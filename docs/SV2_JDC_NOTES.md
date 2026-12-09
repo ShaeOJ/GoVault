@@ -227,12 +227,26 @@ memory still point at the right thing.)
    header construction in a throwaway script, not worth the transcription
    risk for what it would add on top of the job-delivery and share-forward-
    round-trip proof already obtained.
-4. **Hardware proof** (a real BitAxe behind this, mining through GoVault to
-   asicpool) — the actual Stage D of the asicpool design doc, last step,
-   now gated only on this (stages 1-3 above are all done and cross-checked
-   against real asicpool code) — a real ASIC's firmware quirks are exactly
-   the kind of thing none of these synthetic/CLI cross-checks can surface,
-   per asicpool's own hardware-integration bug history.
+4. ~~The live app couldn't actually use any of this~~ — **done 2026-12-10.**
+   New `MiningMode == "sv2proxy"` in `appcore.go` (`config.SV2ProxyConfig` +
+   `startSV2Proxy`), structurally parallel to the existing "proxy" (V1
+   upstream) mode: a local ASIC speaks plain V1 to GoVault exactly as
+   before, GoVault's own upstream leg now speaks SV2 via `sv2proxy.Wire`.
+   **Mining Protocol only** — `SV2ProxyConfig.JD` is accepted in config but
+   deliberately not acted on: Job Declaration's live-app lifecycle
+   (building a template from a local node, re-declaring on every new
+   block, redeeming the result) doesn't exist yet and is a bigger, separate
+   feature than "can GoVault mine through an SV2 pool at all."
+5. **Hardware proof** (a real BitAxe, pointed at a real running GoVault
+   instance configured for `sv2proxy` mode, mining through to asicpool) —
+   the actual Stage D of the asicpool design doc. This is now the ONLY
+   remaining step with no code gaps blocking it — point a BitAxe's stratum
+   URL at GoVault's local V1 port (same as any other miner; it never needs
+   to know the upstream leg is SV2) and watch logs on both ends. A real
+   ASIC's firmware quirks are exactly the kind of thing none of the
+   synthetic/CLI cross-checks so far can surface, per asicpool's own
+   hardware-integration bug history — the only thing left to actually find
+   out is what, if anything, breaks when a real chip is on the other end.
 
 ## If you're continuing this as a different AI agent
 
