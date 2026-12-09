@@ -120,15 +120,52 @@ primitives, is that it proves genuine interoperability between two
 check asicpool's own test suite uses in reverse (its `handshake_test.go` has
 a hand-rolled test *initiator* to drive its real responder).
 
-**What is NOT yet tested, and should be the next real validation step before
-going further:** this code has never talked to asicpool's actual
-`internal/stratum/sv2.Server`/`JDServer`. Both are real, both run as plain
-TCP listeners, both are on the same machine during development — pointing
-this `Client` at a locally-run asicpool instance (even just the Mining
-Protocol half, not full JD yet) would be a strictly stronger proof than
-anything the current test suite can offer, and costs nothing to try: spin up
-asicpool with SV2 enabled on some coin, grab its authority pubkey, and try a
-real `Connect`+`OpenChannel`+mine-a-synthetic-share round trip against it.
+**Update 2026-12-09: done, twice, and both passed.** Built two temporary,
+NOT-committed `cmd/sv2crosscheck` programs (one in each repo — deleted
+afterward, nothing persists this as reusable tooling by choice, see below)
+and ran them as two separate OS processes talking over real `127.0.0.1`
+TCP:
+1. **Mining Protocol only:** a synthetic-template asicpool `sv2.Server`
+   (`nodeClient: nil`, no real Bitcoin node needed) + this package's real
+   `Client`. Handshake → `SetupConnection` → `OpenExtendedMiningChannel` →
+   job delivered and correctly activated → `SubmitSharesExtended` →
+   `SubmitSharesSuccess`. All real, both processes independently written.
+2. **Full JD loop:** asicpool's `sv2.Server` + `sv2.JDServer` together
+   (sharing one `Authority`, `JDResolver` wired exactly like Stage B.5
+   intends) + this package's `JDClient` + `Client`. `ConnectJD` →
+   `AllocateToken` → parsed the pool's real required payout script out of
+   the real response bytes → `BuildDeclaredJob` → `DeclareJob` (accepted by
+   the real `JDServer`) → got a real token back → separately `Connect` to
+   the Mining port → `SetCustomMiningJob` with that token → got a real
+   `job_id` back → **confirmed the actual `NewExtendedMiningJob` carrying
+   that job_id was delivered to the channel**, not just that the redemption
+   call itself returned success.
+
+**What neither run touched, still genuinely unverified:**
+`ProvideMissingTransactions` (both runs used an empty transaction set
+specifically to dodge it), `PushSolution`, and the BIP34/median-time-past
+checks in `handleSetCustomMiningJob` (skipped — the test mining server had
+`nodeClient: nil`, and that check is gated on `if s.nodeClient != nil`).
+If you reuse the recipe below and want to close one of those gaps, the
+empty-tx-set shortcut is the first thing to remove.
+
+**How to redo this** (nothing persists it — rebuild from scratch): in
+asicpool, write a `cmd/` program that builds an `Authority`, a
+`JobManager`, an `sv2.Server` (`nodeClient` can be `nil` for a protocol-only
+check), optionally an `sv2.JDServer` too (needs something satisfying its
+unexported `jdNode` interface — Go allows passing a value that structurally
+matches an unexported interface's method set even though you can't name the
+type yourself, so a tiny `fakeNode` struct in your `cmd/` package's own
+`main` package works fine), wire `miningSrv.JDResolver = jdSrv` if testing
+JD, `Start()` both, print the authority's `PublicKeyX()` as hex, and block
+forever (`select {}`). In GoVault, write a matching throwaway `cmd/`
+program using this package's `Connect`/`ConnectJD`/`BuildDeclaredJob` against
+that printed pubkey. Run the asicpool side in the background, grab its
+printed pubkey, run GoVault's side pointed at it, check the output, kill the
+background process, delete both temp directories when done — this is
+meant to stay a one-off manual check, not grow into permanent dual-process
+test infrastructure in either repo (that would need a different, heavier
+design — e.g. a docker-compose-driven CI job — if ever actually wanted).
 
 ## Where things stand now (updated after tasks 7-9)
 
@@ -173,14 +210,18 @@ All four pieces originally scoped are now built and tested:
    `extranonceReserve` parameter accounted for — get this wrong and shares
    validate locally but fail upstream (or vice versa), the same class of bug
    as asicpool's own Bug 3 from its real-hardware integration history.
-2. **A real cross-check against asicpool's actual running `sv2.Server`/
-   `JDServer`**, per the Tests section above — cheap, not yet done, every
-   test so far is against this session's own test doubles only. Worth doing
-   before (or alongside) #1, since it would catch a wire-format mismatch
-   immediately rather than after more code is built assuming one isn't there.
+2. ~~A real cross-check against asicpool's actual running `sv2.Server`/
+   `JDServer`~~ — **done 2026-12-09, see the Tests section above.** Both the
+   Mining-Protocol-only path and the full JD declare→redeem→deliver loop
+   passed against asicpool's real code. `ProvideMissingTransactions`,
+   `PushSolution`, and the BIP34/MTP checks are still unverified (see the
+   Tests section for exactly why) — a good target if this is revisited.
 3. **Hardware proof** (a real BitAxe behind this, mining through GoVault to
    asicpool) — the actual Stage D of the asicpool design doc, last step,
-   gated on #1 and #2.
+   gated on #1 (and now meaningfully de-risked by #2, though not replaced
+   by it — a real ASIC's firmware quirks are exactly the kind of thing a
+   synthetic cross-check can't surface, per asicpool's own hardware-
+   integration bug history).
 
 ## If you're continuing this as a different AI agent
 
