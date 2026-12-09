@@ -130,37 +130,57 @@ anything the current test suite can offer, and costs nothing to try: spin up
 asicpool with SV2 enabled on some coin, grab its authority pubkey, and try a
 real `Connect`+`OpenChannel`+mine-a-synthetic-share round trip against it.
 
+## Where things stand now (updated after tasks 7-9)
+
+All four pieces originally scoped are now built and tested:
+- `client.go` — Mining Protocol `Client`: connect, open a channel, the real
+  job-activation state machine (immediate vs. future-job-gated-on-
+  SetNewPrevHash), submit shares, redeem a JD token via `SetCustomMiningJob`.
+- `jd_client.go` — `JDClient` (allocate/declare/push-solution) +
+  `BuildDeclaredJob`, which assembles a real Full-Template-mode declaration
+  from a block template already fetched from GoVault's own node (reuses
+  whatever solo mining already pulled — doesn't fetch its own template).
+  Worth knowing: `BuildDeclaredJob` deliberately gives the pool's required
+  payout output only a caller-chosen "tip" and puts the REST of the block's
+  real value in a second output paying GoVault's own address — this is the
+  actual "sovereign" mechanic (per spec, a JDC may do this; the pool's only
+  recourse is paying less for that job). A literal zero tip is rejected
+  since asicpool's own JDS requires nonzero.
+- `bridge.go` — `JobToBridgeJob` / `CustomJobToBridgeJob` /
+  `Client.SubmitShareHex`: translates between this package's types and the
+  plain V1 hex-string shapes `internal/upstream.JobParams` and
+  `internal/stratum`'s share-submission code already use, without this
+  package importing either of those (kept it a clean protocol-only
+  package; `upstream.JobParams` is a trivial field-for-field copy from
+  `BridgeJob`, no real conversion logic needed on the caller's side).
+
 ## What's NOT built yet
 
-In rough dependency order:
-
-1. **JD declare/redeem client logic.** This repo has the *codec* (step 6
-   above: `AllocateMiningJobToken`, `DeclareMiningJob`, etc.) and the
-   *transport* (`SetCustomMiningJob` is even wired into `client.go` already)
-   but nothing that actually: (a) builds a real transaction set/coinbase
-   from GoVault's own node (it already does this for V1 solo mining — see
-   `internal/node/blocktemplate.go` and however `internal/appcore` currently
-   drives solo mode — reuse that, don't rebuild template-fetching), (b)
-   drives the AllocateMiningJobToken → DeclareMiningJob → (handle
-   ProvideMissingTransactions if the pool asks for any raw tx data) →
-   DeclareMiningJob.Success flow on a **separate connection** to the JD
-   port, and (c) feeds the resulting token into `Client.SetCustomMiningJob`
-   on the Mining Protocol connection to actually redeem it.
-2. **Bridge to GoVault's existing local V1 server.** The whole point: a real
-   ASIC plugged into GoVault via plain Stratum V1 (already works today, see
-   `internal/stratum/server.go`) needs to actually mine whatever job this
-   new upstream SV2/JD connection produces, and GoVault needs to translate
-   the ASIC's V1 shares back into `Client.SubmitShare` calls upstream. This
-   is genuinely the only part of Stage C that makes any of the above useful
-   to an actual user — steps 1 and this repo's existing code are both solid
-   in isolation, but disconnected from each other.
-3. **A real cross-check against asicpool**, per the Tests section above —
-   ideally before or alongside building 1/2, since it's cheap and would
-   catch any wire-format mismatch early rather than after a lot more code
-   is built on top of an assumption.
-4. **Hardware proof** (a real BitAxe behind this, mining through GoVault to
+1. **The actual wiring into GoVault's `stratum.Server` proxy-mode session
+   management** (`internal/stratum/server.go`'s existing `OnMinerConnect`/
+   `BroadcastUpstreamJob`/`SetProxyMode` machinery, or a new sibling to it) —
+   this is genuinely the only remaining piece that makes any of the above
+   useful to an actual user plugging a real ASIC into GoVault. The
+   translation functions exist and are tested; nothing calls them from the
+   live server path yet. Look at how the EXISTING V1-upstream proxy mode
+   wires `upstream.Client`'s `OnJob` into `BroadcastUpstreamJob` and how a
+   local session's submitted share reaches `upstream.Client.SubmitShare` —
+   the SV2/JD version is a structural analog, swapping `sv2.Client`/
+   `sv2.JDClient` in for `upstream.Client`. The one subtlety existing proxy
+   mode already solves that this needs too: the LOCAL per-ASIC extranonce1/
+   extranonce2 allocation has to be sized so that local_en1+local_en2
+   together are EXACTLY the extranonce space `BuildDeclaredJob`'s
+   `extranonceReserve` parameter accounted for — get this wrong and shares
+   validate locally but fail upstream (or vice versa), the same class of bug
+   as asicpool's own Bug 3 from its real-hardware integration history.
+2. **A real cross-check against asicpool's actual running `sv2.Server`/
+   `JDServer`**, per the Tests section above — cheap, not yet done, every
+   test so far is against this session's own test doubles only. Worth doing
+   before (or alongside) #1, since it would catch a wire-format mismatch
+   immediately rather than after more code is built assuming one isn't there.
+3. **Hardware proof** (a real BitAxe behind this, mining through GoVault to
    asicpool) — the actual Stage D of the asicpool design doc, last step,
-   gated on everything above.
+   gated on #1 and #2.
 
 ## If you're continuing this as a different AI agent
 
