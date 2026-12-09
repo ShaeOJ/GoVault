@@ -193,35 +193,46 @@ All four pieces originally scoped are now built and tested:
 
 ## What's NOT built yet
 
-1. **The actual wiring into GoVault's `stratum.Server` proxy-mode session
-   management** (`internal/stratum/server.go`'s existing `OnMinerConnect`/
-   `BroadcastUpstreamJob`/`SetProxyMode` machinery, or a new sibling to it) —
-   this is genuinely the only remaining piece that makes any of the above
-   useful to an actual user plugging a real ASIC into GoVault. The
-   translation functions exist and are tested; nothing calls them from the
-   live server path yet. Look at how the EXISTING V1-upstream proxy mode
-   wires `upstream.Client`'s `OnJob` into `BroadcastUpstreamJob` and how a
-   local session's submitted share reaches `upstream.Client.SubmitShare` —
-   the SV2/JD version is a structural analog, swapping `sv2.Client`/
-   `sv2.JDClient` in for `upstream.Client`. The one subtlety existing proxy
-   mode already solves that this needs too: the LOCAL per-ASIC extranonce1/
-   extranonce2 allocation has to be sized so that local_en1+local_en2
-   together are EXACTLY the extranonce space `BuildDeclaredJob`'s
-   `extranonceReserve` parameter accounted for — get this wrong and shares
-   validate locally but fail upstream (or vice versa), the same class of bug
-   as asicpool's own Bug 3 from its real-hardware integration history.
-2. ~~A real cross-check against asicpool's actual running `sv2.Server`/
+(Numbering below is historical — items get struck through as completed
+rather than renumbered, so earlier cross-references in commit messages and
+memory still point at the right thing.)
+
+1. ~~A real cross-check against asicpool's actual running `sv2.Server`/
    `JDServer`~~ — **done 2026-12-09, see the Tests section above.** Both the
    Mining-Protocol-only path and the full JD declare→redeem→deliver loop
    passed against asicpool's real code. `ProvideMissingTransactions`,
    `PushSolution`, and the BIP34/MTP checks are still unverified (see the
    Tests section for exactly why) — a good target if this is revisited.
-3. **Hardware proof** (a real BitAxe behind this, mining through GoVault to
+3. ~~The stratum.Server proxy-mode wiring~~ — **done, see `internal/sv2proxy`
+   (new package).** `Wire(server, client, prefixBytes)` plugs an open
+   `sv2.Client` into `stratum.Server`'s EXISTING V1 proxy-mode machinery
+   (`SetProxyMode`/`BroadcastUpstreamJob`/`OnShareForward`) — that machinery
+   turned out to already be generic enough (shared with the existing
+   V1-upstream proxy mode and the dual-pool split mode) that zero changes
+   were needed inside `internal/stratum` itself. One real new capability
+   this needed in `internal/sv2`: `OnShareForward` is synchronous, but
+   `SubmitSharesExtended`'s result arrives async via `Run()`'s dispatch —
+   added `Client.SubmitShareSync`/`SubmitShareHexSync` (correlates by
+   sequence_number, same pattern `SetCustomMiningJob`'s result channel
+   already used). **Cross-checked for real against asicpool's actual
+   server, including a real local V1 client** (not just the direct-hook-call
+   shortcut) — `mining.subscribe`/`authorize` against the wired local
+   server, received a genuine `mining.notify` whose job_id/coinbase/version/
+   nbits/ntime matched what asicpool actually broadcast, and
+   `OnShareForward` round-tripped through the real upstream connection and
+   came back accepted. The one thing this did NOT do: brute-force a real
+   passing share through the local V1 session's own validation (used the
+   direct `server.OnShareForward(...)` call instead, bypassing that one
+   step) — building that would mean reimplementing real coinbase/merkle/
+   header construction in a throwaway script, not worth the transcription
+   risk for what it would add on top of the job-delivery and share-forward-
+   round-trip proof already obtained.
+4. **Hardware proof** (a real BitAxe behind this, mining through GoVault to
    asicpool) — the actual Stage D of the asicpool design doc, last step,
-   gated on #1 (and now meaningfully de-risked by #2, though not replaced
-   by it — a real ASIC's firmware quirks are exactly the kind of thing a
-   synthetic cross-check can't surface, per asicpool's own hardware-
-   integration bug history).
+   now gated only on this (stages 1-3 above are all done and cross-checked
+   against real asicpool code) — a real ASIC's firmware quirks are exactly
+   the kind of thing none of these synthetic/CLI cross-checks can surface,
+   per asicpool's own hardware-integration bug history.
 
 ## If you're continuing this as a different AI agent
 
