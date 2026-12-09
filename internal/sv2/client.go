@@ -81,6 +81,9 @@ type Client struct {
 	openChannelResultCh chan openChannelResult
 	setCustomJobResultCh chan setCustomJobResult
 
+	pendingSharesMu sync.Mutex
+	pendingShares   map[uint32]chan shareResult // keyed by sequence_number, for SubmitShareSync
+
 	// Callbacks — called from Run()'s goroutine, so must not block.
 	OnJob         func(*Job)
 	OnTargetChanged func(target []byte)
@@ -166,6 +169,7 @@ func Connect(cfg Config) (*Client, error) {
 		pendingJobs:          make(map[uint32]*Job),
 		openChannelResultCh:  make(chan openChannelResult, 1),
 		setCustomJobResultCh: make(chan setCustomJobResult, 1),
+		pendingShares:        make(map[uint32]chan shareResult),
 	}, nil
 }
 
@@ -228,6 +232,15 @@ func (c *Client) ChannelInfo() (channelID uint32, extranoncePrefix []byte, extra
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.channelID, c.extranoncePrefix, c.extranonceSize
+}
+
+// Target returns this channel's current target (set by OpenChannel's
+// response, updated by any later SetTarget) — U256, same byte-order
+// convention every other hash/target field in this package uses.
+func (c *Client) Target() []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.target
 }
 
 // CurrentJob returns the currently active job, or nil if none has activated
@@ -350,6 +363,7 @@ func (c *Client) handleSubmitSharesSuccess(payload []byte) {
 	if err != nil {
 		return
 	}
+	c.deliverShareResult(msg.LastSequenceNumber, shareResult{accepted: true})
 	if c.OnShareAccepted != nil {
 		c.OnShareAccepted(msg.NewSubmitsAcceptedCount, msg.NewSharesSum)
 	}
@@ -360,8 +374,29 @@ func (c *Client) handleSubmitSharesError(payload []byte) {
 	if err != nil {
 		return
 	}
+	c.deliverShareResult(msg.SequenceNumber, shareResult{accepted: false, reason: msg.ErrorCode})
 	if c.OnShareRejected != nil {
 		c.OnShareRejected(msg.ErrorCode)
+	}
+}
+
+// shareResult is what SubmitShareSync waits for — delivered by Run()'s own
+// dispatch loop via deliverShareResult, same correlate-by-sequence-number
+// pattern SetCustomMiningJob's result channel already uses.
+type shareResult struct {
+	accepted bool
+	reason   string
+}
+
+func (c *Client) deliverShareResult(seq uint32, res shareResult) {
+	c.pendingSharesMu.Lock()
+	ch, ok := c.pendingShares[seq]
+	c.pendingSharesMu.Unlock()
+	if ok {
+		select {
+		case ch <- res:
+		default:
+		}
 	}
 }
 
@@ -394,6 +429,14 @@ func (c *Client) handleSetCustomMiningJobError(payload []byte) {
 // asicpool's own JobToExtendedMiningJob doc comment describes from the
 // other side of this exact exchange).
 func (c *Client) SubmitShare(jobID uint32, extranonce []byte, nonce, ntime, version uint32) error {
+	_, err := c.sendSubmitShares(jobID, extranonce, nonce, ntime, version)
+	return err
+}
+
+// sendSubmitShares does the actual encode+write, returning the sequence
+// number used — shared by both the fire-and-forget SubmitShare and the
+// correlated SubmitShareSync below.
+func (c *Client) sendSubmitShares(jobID uint32, extranonce []byte, nonce, ntime, version uint32) (uint32, error) {
 	c.mu.Lock()
 	channelID := c.channelID
 	c.mu.Unlock()
@@ -405,9 +448,50 @@ func (c *Client) SubmitShare(jobID uint32, extranonce []byte, nonce, ntime, vers
 	}
 	b, err := msg.Encode()
 	if err != nil {
-		return fmt.Errorf("sv2: encode SubmitSharesExtended: %w", err)
+		return seq, fmt.Errorf("sv2: encode SubmitSharesExtended: %w", err)
 	}
-	return c.tr.WriteFrame(&Frame{ChannelMsg: true, MsgType: MsgSubmitSharesExtended, Payload: b})
+	return seq, c.tr.WriteFrame(&Frame{ChannelMsg: true, MsgType: MsgSubmitSharesExtended, Payload: b})
+}
+
+// SubmitShareSync submits a share and BLOCKS until the pool's
+// SubmitSharesSuccess/Error for this exact submission arrives (correlated
+// by sequence_number), or timeout elapses. This exists for bridging into
+// GoVault's V1 proxy-mode machinery (internal/stratum/server.go's
+// OnShareForward callback is synchronous — a local ASIC's share isn't
+// acknowledged to IT until the upstream round trip completes, same as the
+// existing V1-upstream proxy path's blocking internal/upstream.Client.SubmitShare)
+// — anything that doesn't need a synchronous answer should just use
+// SubmitShare and the OnShareAccepted/OnShareRejected callbacks instead;
+// both this and the callbacks fire for every submission regardless of which
+// path was used to send it. Run() must already be looping.
+func (c *Client) SubmitShareSync(jobID uint32, extranonce []byte, nonce, ntime, version uint32, timeout time.Duration) (accepted bool, reason string, err error) {
+	resultCh := make(chan shareResult, 1)
+
+	// sendSubmitShares mints the sequence number as a side effect of
+	// writing the frame — register the pending entry only AFTER it
+	// returns, so the key is known, but BEFORE this function can return
+	// control to the caller (there's no window for Run()'s dispatch to
+	// race ahead of registration: it can't process a response to a frame
+	// that hasn't been sent yet).
+	seq, sendErr := c.sendSubmitShares(jobID, extranonce, nonce, ntime, version)
+	if sendErr != nil {
+		return false, "", sendErr
+	}
+	c.pendingSharesMu.Lock()
+	c.pendingShares[seq] = resultCh
+	c.pendingSharesMu.Unlock()
+	defer func() {
+		c.pendingSharesMu.Lock()
+		delete(c.pendingShares, seq)
+		c.pendingSharesMu.Unlock()
+	}()
+
+	select {
+	case res := <-resultCh:
+		return res.accepted, res.reason, nil
+	case <-time.After(timeout):
+		return false, "", fmt.Errorf("sv2: timed out waiting for share result (sequence %d)", seq)
+	}
 }
 
 // SetCustomMiningJob redeems a Job Declaration token on this mining

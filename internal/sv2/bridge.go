@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strconv"
+	"time"
 
 	"govault/internal/node"
 )
@@ -135,21 +136,43 @@ func reverseHexCopy(b []byte) []byte {
 // over this SV2 channel can pass its fields straight through with no
 // reformatting beyond this one call.
 func (c *Client) SubmitShareHex(jobIDHex, extranonceHex, ntimeHex, nonceHex, versionHex string) error {
-	jobID, err := ParseJobID(jobIDHex)
+	jobID, extranonce, nonce, ntime, version, err := c.parseShareHexArgs(jobIDHex, extranonceHex, ntimeHex, nonceHex, versionHex)
 	if err != nil {
 		return err
 	}
-	extranonce, err := hex.DecodeString(extranonceHex)
+	return c.SubmitShare(jobID, extranonce, nonce, ntime, version)
+}
+
+// SubmitShareHexSync is SubmitShareHex's blocking counterpart (see
+// Client.SubmitShareSync's doc comment for why this exists) — same hex-
+// string argument shape internal/upstream.Client.SubmitShare uses, so a
+// caller forwarding shares from GoVault's existing V1 proxy-mode session
+// code (stratum.Server's OnShareForward callback) can be a near-literal
+// drop-in for that function.
+func (c *Client) SubmitShareHexSync(jobIDHex, extranonceHex, ntimeHex, nonceHex, versionHex string, timeout time.Duration) (accepted bool, reason string, err error) {
+	jobID, extranonce, nonce, ntime, version, err := c.parseShareHexArgs(jobIDHex, extranonceHex, ntimeHex, nonceHex, versionHex)
 	if err != nil {
-		return fmt.Errorf("sv2: decode extranonce %q: %w", extranonceHex, err)
+		return false, "", err
 	}
-	ntime, err := parseBEHex32(ntimeHex)
+	return c.SubmitShareSync(jobID, extranonce, nonce, ntime, version, timeout)
+}
+
+func (c *Client) parseShareHexArgs(jobIDHex, extranonceHex, ntimeHex, nonceHex, versionHex string) (jobID uint32, extranonce []byte, nonce, ntime, version uint32, err error) {
+	jobID, err = ParseJobID(jobIDHex)
 	if err != nil {
-		return fmt.Errorf("sv2: ntime: %w", err)
+		return 0, nil, 0, 0, 0, err
 	}
-	nonce, err := parseBEHex32(nonceHex)
+	extranonce, err = hex.DecodeString(extranonceHex)
 	if err != nil {
-		return fmt.Errorf("sv2: nonce: %w", err)
+		return 0, nil, 0, 0, 0, fmt.Errorf("sv2: decode extranonce %q: %w", extranonceHex, err)
+	}
+	ntime, err = parseBEHex32(ntimeHex)
+	if err != nil {
+		return 0, nil, 0, 0, 0, fmt.Errorf("sv2: ntime: %w", err)
+	}
+	nonce, err = parseBEHex32(nonceHex)
+	if err != nil {
+		return 0, nil, 0, 0, 0, fmt.Errorf("sv2: nonce: %w", err)
 	}
 	// SV2 miners submit the fully-rolled header version directly (no
 	// separate mask/bits negotiation the way V1's mining.configure works) —
@@ -157,14 +180,13 @@ func (c *Client) SubmitShareHex(jobIDHex, extranonceHex, ntimeHex, nonceHex, ver
 	// gives on the pool side of this exact exchange. If versionHex is empty
 	// (a downstream ASIC that didn't negotiate version rolling at all),
 	// fall back to this job's own version unmodified.
-	var version uint32
 	if versionHex != "" {
 		version, err = parseBEHex32(versionHex)
 		if err != nil {
-			return fmt.Errorf("sv2: version: %w", err)
+			return 0, nil, 0, 0, 0, fmt.Errorf("sv2: version: %w", err)
 		}
 	} else if job := c.CurrentJob(); job != nil {
 		version = job.Version
 	}
-	return c.SubmitShare(jobID, extranonce, nonce, ntime, version)
+	return jobID, extranonce, nonce, ntime, version, nil
 }
