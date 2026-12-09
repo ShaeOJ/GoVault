@@ -1,0 +1,452 @@
+package sv2
+
+import (
+	"fmt"
+	"net"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// client.go assembles the codec (messages.go), handshake (noise.go), and
+// framing (transport.go) pieces into something that actually drives one
+// Mining Protocol connection end to end — "Stage C" of asicpool's
+// docs/SV2_JOB_DECLARATION.md ("SV2 Sovereign"), the Job Declaration Client
+// companion program GoVault is meant to become. This file is the Mining
+// Protocol half only: dial, open a channel, track job activation, submit
+// shares. Job Declaration's own declare/redeem flow (a separate connection,
+// typically to the same pool) is a different file, not built yet.
+
+// Config is what's needed to connect to one SV2 Mining Protocol pool port.
+type Config struct {
+	Address         string // host:port
+	AuthorityPubkeyX []byte // the pool's pinned x-only pubkey (32 bytes) — see DecodeAuthorityPubkeyBase58
+	UserIdentity    string // "address.worker", same convention as V1's username field
+	NominalHashRate float32
+	MaxTarget       []byte // U256; nil defaults to all-0xFF ("no preference")
+
+	Vendor          string
+	HardwareVersion string
+	Firmware        string
+	DeviceID        string
+
+	DialTimeout time.Duration // defaults to 10s
+}
+
+// Job is one activated (or about-to-activate) mining job, with everything a
+// caller needs to build a block header and submit a share — the Mining
+// Protocol counterpart of asicpool's stratum.Job, assembled from whichever
+// of NewExtendedMiningJob/SetNewPrevHash/SetCustomMiningJob actually produced
+// it (see Client's job-activation state machine below).
+type Job struct {
+	ChannelID             uint32
+	JobID                 uint32
+	Version               uint32
+	VersionRollingAllowed bool
+	MerklePath            [][]byte // ordered from deepest
+	CoinbaseTxPrefix      []byte
+	CoinbaseTxSuffix      []byte
+
+	// PrevHash/NTimeStart/NBits come from whichever SetNewPrevHash (or, for a
+	// custom job, SetCustomMiningJob itself) actually activated this job —
+	// a NewExtendedMiningJob alone never carries them.
+	PrevHash   []byte
+	NTimeStart uint32
+	NBits      uint32
+}
+
+// Client drives one Mining Protocol connection: one channel, one job-
+// activation state machine, shares in and job/result callbacks out.
+// Concurrency: Run() owns the read side; SubmitShare and OpenChannel are
+// safe to call from other goroutines (both just write a frame and, for
+// OpenChannel, wait on a response channel Run() feeds).
+type Client struct {
+	conn net.Conn
+	tr   *Transport
+	cfg  Config
+
+	mu               sync.Mutex
+	channelID        uint32
+	channelOpen      bool
+	extranoncePrefix []byte
+	extranonceSize   uint16
+	target           []byte
+	lastPrevHash     []byte // most recent SetNewPrevHash.PrevHash, for an immediate-activation job that arrives before any SetNewPrevHash is otherwise relevant
+	lastNBits        uint32
+	currentJob       *Job
+	pendingJobs      map[uint32]*Job // NewExtendedMiningJob with NTimeStart absent, awaiting a matching SetNewPrevHash
+
+	seq atomic.Uint32 // SubmitSharesExtended sequence_number counter
+
+	openChannelResultCh chan openChannelResult
+	setCustomJobResultCh chan setCustomJobResult
+
+	// Callbacks — called from Run()'s goroutine, so must not block.
+	OnJob         func(*Job)
+	OnTargetChanged func(target []byte)
+	OnShareAccepted func(newSubmitsAcceptedCount uint32, newSharesSum uint64)
+	OnShareRejected func(errorCode string)
+}
+
+type openChannelResult struct {
+	success *OpenExtendedMiningChannelSuccess
+	errMsg  string
+}
+
+type setCustomJobResult struct {
+	success *SetCustomMiningJobSuccess
+	errMsg  string
+}
+
+// Connect dials cfg.Address, performs the Noise handshake (pinning
+// cfg.AuthorityPubkeyX), and sends SetupConnection. It does NOT open a
+// channel yet — call OpenChannel next, then Run to start processing.
+func Connect(cfg Config) (*Client, error) {
+	timeout := cfg.DialTimeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	conn, err := net.DialTimeout("tcp", cfg.Address, timeout)
+	if err != nil {
+		return nil, fmt.Errorf("sv2: dial %s: %w", cfg.Address, err)
+	}
+
+	conn.SetDeadline(time.Now().Add(timeout))
+	tr, err := ConnectInitiator(conn, cfg.AuthorityPubkeyX)
+	if err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("sv2: handshake: %w", err)
+	}
+
+	host, portStr, _ := net.SplitHostPort(cfg.Address)
+	var port uint16
+	fmt.Sscanf(portStr, "%d", &port)
+
+	sc := &SetupConnection{
+		Protocol: ProtocolMining, MinVersion: 2, MaxVersion: 2,
+		EndpointHost: host, EndpointPort: port,
+		Vendor: cfg.Vendor, HardwareVersion: cfg.HardwareVersion,
+		Firmware: cfg.Firmware, DeviceID: cfg.DeviceID,
+	}
+	scBytes, err := sc.Encode()
+	if err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("sv2: encode SetupConnection: %w", err)
+	}
+	if err := tr.WriteFrame(&Frame{MsgType: MsgSetupConnection, Payload: scBytes}); err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("sv2: write SetupConnection: %w", err)
+	}
+	frame, err := tr.ReadFrame()
+	if err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("sv2: read SetupConnection response: %w", err)
+	}
+	switch frame.MsgType {
+	case MsgSetupConnectionSuccess:
+		// nothing in the response we need to act on yet (selected_version,
+		// flags — this client doesn't negotiate optional flags today).
+	case MsgSetupConnectionError:
+		errMsg, decErr := DecodeSetupConnectionError(frame.Payload)
+		conn.Close()
+		if decErr != nil {
+			return nil, fmt.Errorf("sv2: SetupConnection rejected (undecodable error)")
+		}
+		return nil, fmt.Errorf("sv2: SetupConnection rejected: %s", errMsg.ErrorCode)
+	default:
+		conn.Close()
+		return nil, fmt.Errorf("sv2: unexpected response to SetupConnection, msg_type %#x", frame.MsgType)
+	}
+
+	conn.SetDeadline(time.Time{}) // clear the dial-phase deadline; Run() manages its own
+	return &Client{
+		conn:                 conn,
+		tr:                   tr,
+		cfg:                  cfg,
+		pendingJobs:          make(map[uint32]*Job),
+		openChannelResultCh:  make(chan openChannelResult, 1),
+		setCustomJobResultCh: make(chan setCustomJobResult, 1),
+	}, nil
+}
+
+// OpenChannel sends OpenExtendedMiningChannel and blocks for the response.
+// Call once, before Run.
+func (c *Client) OpenChannel() error {
+	maxTarget := c.cfg.MaxTarget
+	if maxTarget == nil {
+		maxTarget = make([]byte, 32)
+		for i := range maxTarget {
+			maxTarget[i] = 0xff
+		}
+	}
+	req := &OpenExtendedMiningChannel{
+		RequestID: 1, UserIdentity: c.cfg.UserIdentity,
+		NominalHashRate: c.cfg.NominalHashRate, MaxTarget: maxTarget, MinExtranonceSize: 4,
+	}
+	reqBytes, err := req.Encode()
+	if err != nil {
+		return fmt.Errorf("sv2: encode OpenExtendedMiningChannel: %w", err)
+	}
+	if err := c.tr.WriteFrame(&Frame{ChannelMsg: true, MsgType: MsgOpenExtendedMiningChannel, Payload: reqBytes}); err != nil {
+		return fmt.Errorf("sv2: write OpenExtendedMiningChannel: %w", err)
+	}
+
+	frame, err := c.tr.ReadFrame()
+	if err != nil {
+		return fmt.Errorf("sv2: read OpenExtendedMiningChannel response: %w", err)
+	}
+	switch frame.MsgType {
+	case MsgOpenExtendedMiningChannelSuccess:
+		resp, err := DecodeOpenExtendedMiningChannelSuccess(frame.Payload)
+		if err != nil {
+			return fmt.Errorf("sv2: decode OpenExtendedMiningChannelSuccess: %w", err)
+		}
+		c.mu.Lock()
+		c.channelID = resp.ChannelID
+		c.channelOpen = true
+		c.extranoncePrefix = resp.ExtranoncePrefix
+		c.extranonceSize = resp.ExtranonceSize
+		c.target = resp.Target
+		c.mu.Unlock()
+		return nil
+	case MsgOpenMiningChannelError:
+		errMsg, decErr := DecodeOpenMiningChannelError(frame.Payload)
+		if decErr != nil {
+			return fmt.Errorf("sv2: OpenExtendedMiningChannel rejected (undecodable error)")
+		}
+		return fmt.Errorf("sv2: OpenExtendedMiningChannel rejected: %s", errMsg.ErrorCode)
+	default:
+		return fmt.Errorf("sv2: unexpected response to OpenExtendedMiningChannel, msg_type %#x", frame.MsgType)
+	}
+}
+
+// ChannelInfo returns this client's channel ID, extranonce prefix, and the
+// rollable extranonce2 size — everything a caller needs to build shares
+// (e.g. task 9's V1-bridge, which maps a downstream ASIC's own extranonce2
+// straight through). Only valid after a successful OpenChannel.
+func (c *Client) ChannelInfo() (channelID uint32, extranoncePrefix []byte, extranonceSize uint16) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.channelID, c.extranoncePrefix, c.extranonceSize
+}
+
+// CurrentJob returns the currently active job, or nil if none has activated
+// yet (possible right after OpenChannel, before the first NewExtendedMiningJob
+// + SetNewPrevHash pair arrives).
+func (c *Client) CurrentJob() *Job {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.currentJob
+}
+
+// Run processes incoming frames until the connection closes or ctx-less
+// error occurs. Blocking — callers run it in its own goroutine. Dispatches
+// jobs/target changes/share results to the Client's callback fields.
+func (c *Client) Run() error {
+	for {
+		frame, err := c.tr.ReadFrame()
+		if err != nil {
+			return err
+		}
+		switch frame.MsgType {
+		case MsgNewExtendedMiningJob:
+			c.handleNewExtendedMiningJob(frame.Payload)
+		case MsgSetNewPrevHash:
+			c.handleSetNewPrevHash(frame.Payload)
+		case MsgSetTarget:
+			c.handleSetTarget(frame.Payload)
+		case MsgSubmitSharesSuccess:
+			c.handleSubmitSharesSuccess(frame.Payload)
+		case MsgSubmitSharesError:
+			c.handleSubmitSharesError(frame.Payload)
+		case MsgSetCustomMiningJobSuccess:
+			c.handleSetCustomMiningJobSuccess(frame.Payload)
+		case MsgSetCustomMiningJobError:
+			c.handleSetCustomMiningJobError(frame.Payload)
+		default:
+			// Unrecognized/unused message types (UpdateChannel.Error, etc.)
+			// are silently ignored rather than treated as fatal — matches
+			// asicpool server-side channel.go's posture toward anything it
+			// doesn't specifically handle.
+		}
+	}
+}
+
+func (c *Client) handleNewExtendedMiningJob(payload []byte) {
+	msg, err := DecodeNewExtendedMiningJob(payload)
+	if err != nil {
+		return
+	}
+	job := &Job{
+		ChannelID: msg.ChannelID, JobID: msg.JobID, Version: msg.Version,
+		VersionRollingAllowed: msg.VersionRollingAllowed,
+		MerklePath:            msg.MerklePath,
+		CoinbaseTxPrefix:      msg.CoinbaseTxPrefix,
+		CoinbaseTxSuffix:      msg.CoinbaseTxSuffix,
+	}
+
+	c.mu.Lock()
+	if msg.NTimeStart != nil {
+		// Immediate activation: use whatever prevhash/nbits are already
+		// known on this channel (set by the most recent SetNewPrevHash).
+		job.NTimeStart = *msg.NTimeStart
+		job.PrevHash = c.lastPrevHash
+		job.NBits = c.lastNBits
+		c.currentJob = job
+	} else {
+		// Future job: hold until a SetNewPrevHash references this job_id.
+		c.pendingJobs[msg.JobID] = job
+	}
+	c.mu.Unlock()
+
+	if msg.NTimeStart != nil && c.OnJob != nil {
+		c.OnJob(job)
+	}
+}
+
+func (c *Client) handleSetNewPrevHash(payload []byte) {
+	msg, err := DecodeSetNewPrevHash(payload)
+	if err != nil {
+		return
+	}
+
+	c.mu.Lock()
+	c.lastPrevHash = msg.PrevHash
+	c.lastNBits = msg.NBits
+	job, ok := c.pendingJobs[msg.JobID]
+	if ok {
+		job.PrevHash = msg.PrevHash
+		job.NTimeStart = msg.NTimeStart
+		job.NBits = msg.NBits
+		delete(c.pendingJobs, msg.JobID)
+		// A new prevhash makes every OTHER still-pending job stale — a
+		// future job was always relative to the block this SetNewPrevHash
+		// just changed.
+		c.pendingJobs = make(map[uint32]*Job)
+		c.currentJob = job
+	}
+	c.mu.Unlock()
+
+	if ok && c.OnJob != nil {
+		c.OnJob(job)
+	}
+}
+
+func (c *Client) handleSetTarget(payload []byte) {
+	msg, err := DecodeSetTarget(payload)
+	if err != nil {
+		return
+	}
+	c.mu.Lock()
+	c.target = msg.Target
+	c.mu.Unlock()
+	if c.OnTargetChanged != nil {
+		c.OnTargetChanged(msg.Target)
+	}
+}
+
+func (c *Client) handleSubmitSharesSuccess(payload []byte) {
+	msg, err := DecodeSubmitSharesSuccess(payload)
+	if err != nil {
+		return
+	}
+	if c.OnShareAccepted != nil {
+		c.OnShareAccepted(msg.NewSubmitsAcceptedCount, msg.NewSharesSum)
+	}
+}
+
+func (c *Client) handleSubmitSharesError(payload []byte) {
+	msg, err := DecodeSubmitSharesError(payload)
+	if err != nil {
+		return
+	}
+	if c.OnShareRejected != nil {
+		c.OnShareRejected(msg.ErrorCode)
+	}
+}
+
+func (c *Client) handleSetCustomMiningJobSuccess(payload []byte) {
+	msg, err := DecodeSetCustomMiningJobSuccess(payload)
+	if err != nil {
+		return
+	}
+	select {
+	case c.setCustomJobResultCh <- setCustomJobResult{success: msg}:
+	default:
+	}
+}
+
+func (c *Client) handleSetCustomMiningJobError(payload []byte) {
+	msg, err := DecodeSetCustomMiningJobError(payload)
+	if err != nil {
+		return
+	}
+	select {
+	case c.setCustomJobResultCh <- setCustomJobResult{errMsg: msg.ErrorCode}:
+	default:
+	}
+}
+
+// SubmitShare sends SubmitSharesExtended for jobID. extranonce is this
+// client's full contribution to the coinbase (its channel's
+// extranonce_prefix is NOT included here — the pool already has it from
+// OpenExtendedMiningChannelSuccess and prepends it itself, same convention
+// asicpool's own JobToExtendedMiningJob doc comment describes from the
+// other side of this exact exchange).
+func (c *Client) SubmitShare(jobID uint32, extranonce []byte, nonce, ntime, version uint32) error {
+	c.mu.Lock()
+	channelID := c.channelID
+	c.mu.Unlock()
+
+	seq := c.seq.Add(1)
+	msg := &SubmitSharesExtended{
+		ChannelID: channelID, SequenceNumber: seq, JobID: jobID,
+		Nonce: nonce, NTime: ntime, Version: version, Extranonce: extranonce,
+	}
+	b, err := msg.Encode()
+	if err != nil {
+		return fmt.Errorf("sv2: encode SubmitSharesExtended: %w", err)
+	}
+	return c.tr.WriteFrame(&Frame{ChannelMsg: true, MsgType: MsgSubmitSharesExtended, Payload: b})
+}
+
+// SetCustomMiningJob redeems a Job Declaration token on this mining
+// connection (Stage B.5's client-side counterpart) and blocks for the
+// pool's response. Run() must already be looping (it feeds the response
+// back via an internal channel) — call this from a different goroutine
+// than Run(), not before starting it.
+func (c *Client) SetCustomMiningJob(token []byte, version uint32, prevHash []byte, ntimeStart, nbits uint32,
+	coinbaseTxVersion uint32, coinbasePrefix []byte, coinbaseInputNSequence uint32,
+	coinbaseTxOutputs []byte, coinbaseLocktime uint32, merklePath [][]byte) (jobID uint32, err error) {
+	c.mu.Lock()
+	channelID := c.channelID
+	c.mu.Unlock()
+
+	msg := &SetCustomMiningJob{
+		ChannelID: channelID, RequestID: 1, MiningJobToken: token,
+		Version: version, PrevHash: prevHash, NTimeStart: ntimeStart, NBits: nbits,
+		CoinbaseTxVersion: coinbaseTxVersion, CoinbasePrefix: coinbasePrefix,
+		CoinbaseTxInputNSequence: coinbaseInputNSequence, CoinbaseTxOutputs: coinbaseTxOutputs,
+		CoinbaseTxLocktime: coinbaseLocktime, MerklePath: merklePath,
+	}
+	b, err := msg.Encode()
+	if err != nil {
+		return 0, fmt.Errorf("sv2: encode SetCustomMiningJob: %w", err)
+	}
+	if err := c.tr.WriteFrame(&Frame{ChannelMsg: true, MsgType: MsgSetCustomMiningJob, Payload: b}); err != nil {
+		return 0, fmt.Errorf("sv2: write SetCustomMiningJob: %w", err)
+	}
+
+	select {
+	case res := <-c.setCustomJobResultCh:
+		if res.errMsg != "" {
+			return 0, fmt.Errorf("sv2: SetCustomMiningJob rejected: %s", res.errMsg)
+		}
+		return res.success.JobID, nil
+	case <-time.After(30 * time.Second):
+		return 0, fmt.Errorf("sv2: SetCustomMiningJob: timed out waiting for response")
+	}
+}
+
+// Close closes the underlying connection.
+func (c *Client) Close() error { return c.conn.Close() }

@@ -131,6 +131,22 @@ type OpenExtendedMiningChannelSuccess struct {
 	GroupChannelID   uint32
 }
 
+// Encode exists for test harnesses that simulate the server/responder side.
+func (m *OpenExtendedMiningChannelSuccess) Encode() ([]byte, error) {
+	w := newWriter()
+	w.U32(m.RequestID)
+	w.U32(m.ChannelID)
+	if err := w.U256(m.Target); err != nil {
+		return nil, err
+	}
+	w.U16(m.ExtranonceSize)
+	if err := w.B0_32(m.ExtranoncePrefix); err != nil {
+		return nil, err
+	}
+	w.U32(m.GroupChannelID)
+	return w.Bytes(), nil
+}
+
 func DecodeOpenExtendedMiningChannelSuccess(b []byte) (*OpenExtendedMiningChannelSuccess, error) {
 	r := newReader(b)
 	m := &OpenExtendedMiningChannelSuccess{}
@@ -228,6 +244,19 @@ type SetNewPrevHash struct {
 	NBits      uint32
 }
 
+// Encode exists for test harnesses that simulate the server/responder side.
+func (m *SetNewPrevHash) Encode() ([]byte, error) {
+	w := newWriter()
+	w.U32(m.ChannelID)
+	w.U32(m.JobID)
+	if err := w.U256(m.PrevHash); err != nil {
+		return nil, err
+	}
+	w.U32(m.NTimeStart)
+	w.U32(m.NBits)
+	return w.Bytes(), nil
+}
+
 func DecodeSetNewPrevHash(b []byte) (*SetNewPrevHash, error) {
 	r := newReader(b)
 	m := &SetNewPrevHash{}
@@ -281,6 +310,16 @@ type SubmitSharesSuccess struct {
 	LastSequenceNumber      uint32
 	NewSubmitsAcceptedCount uint32
 	NewSharesSum            uint64
+}
+
+// Encode exists for test harnesses that simulate the server/responder side.
+func (m *SubmitSharesSuccess) Encode() ([]byte, error) {
+	w := newWriter()
+	w.U32(m.ChannelID)
+	w.U32(m.LastSequenceNumber)
+	w.U32(m.NewSubmitsAcceptedCount)
+	w.U64(m.NewSharesSum)
+	return w.Bytes(), nil
 }
 
 func DecodeSubmitSharesSuccess(b []byte) (*SubmitSharesSuccess, error) {
