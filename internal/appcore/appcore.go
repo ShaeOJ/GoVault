@@ -23,6 +23,8 @@ import (
 	"govault/internal/node"
 	"govault/internal/proxysplit"
 	"govault/internal/stratum"
+	"govault/internal/sv2"
+	"govault/internal/sv2proxy"
 	"govault/internal/update"
 	"govault/internal/upstream"
 	"govault/internal/version"
@@ -47,6 +49,12 @@ type App struct {
 	// proxyRouter is set instead of upstream when running dual-pool hashrate
 	// splitting (config.Proxy.Split.Enabled). nil in every other mode.
 	proxyRouter *proxysplit.Router
+
+	// sv2Client is set instead of upstream when running "sv2proxy" mode
+	// (config.MiningMode == "sv2proxy") — GoVault's upstream leg speaks SV2
+	// Mining Protocol instead of V1. nil in every other mode. See
+	// internal/sv2proxy.Wire and startSV2Proxy.
+	sv2Client *sv2.Client
 
 	// svcMu protects stratum, upstream, proxyRouter, and monitor pointers
 	// which are written by Start/StopStratum and read from statsLoop + Wails
@@ -355,6 +363,9 @@ func (a *App) StartStratum() error {
 
 	if mode == "proxy" {
 		return a.startProxy()
+	}
+	if mode == "sv2proxy" {
+		return a.startSV2Proxy()
 	}
 	return a.startSolo()
 }
@@ -682,6 +693,96 @@ func (a *App) startProxy() error {
 	return nil
 }
 
+// startSV2Proxy runs "sv2proxy" mode (config.SV2Proxy): a local ASIC still
+// speaks plain V1 to GoVault exactly like ordinary "proxy" mode, but
+// GoVault's own upstream connection speaks SV2 Mining Protocol instead of
+// V1 — e.g. asicpool's "SV2 Sovereign" feature. See
+// internal/sv2proxy.Wire's doc comment for how the local V1 proxy
+// machinery gets reused unchanged; this function is the live-app
+// counterpart of the manual cross-check scripts that already proved this
+// path works against a real pool (see internal/sv2/docs/SV2_JDC_NOTES.md).
+//
+// Mining Protocol only — config.SV2Proxy.JD is accepted but NOT acted on
+// here (see SV2ProxyConfig's doc comment for why: Job Declaration needs a
+// local node to build its own templates/tx sets from, plus ongoing
+// lifecycle wiring — periodic re-declaration on new blocks — that doesn't
+// exist in the live app yet). That's deliberately out of scope for this
+// function; it only wires up what's needed to mine through a pool's SV2
+// Mining Protocol port.
+func (a *App) startSV2Proxy() error {
+	sv2Cfg := a.config.SV2Proxy
+	if sv2Cfg.Address == "" || sv2Cfg.AuthorityPubkey == "" || sv2Cfg.PayoutAddress == "" {
+		return fmt.Errorf("sv2proxy mode is missing required configuration (address/authorityPubkey/payoutAddress)")
+	}
+
+	pubX, err := sv2.DecodeAuthorityPubkeyBase58(sv2Cfg.AuthorityPubkey)
+	if err != nil {
+		return fmt.Errorf("decode pool authority pubkey: %w", err)
+	}
+
+	userIdentity := sv2Cfg.PayoutAddress
+	if sv2Cfg.WorkerName != "" {
+		userIdentity = sv2Cfg.PayoutAddress + "." + sv2Cfg.WorkerName
+	}
+
+	a.log.Infof("app", "starting stratum (sv2proxy) → %s identity=%s", sv2Cfg.Address, userIdentity)
+
+	client, err := sv2.Connect(sv2.Config{
+		Address: sv2Cfg.Address, AuthorityPubkeyX: pubX,
+		UserIdentity: userIdentity, NominalHashRate: 1e9,
+		Vendor: "govault", HardwareVersion: "jdc", Firmware: version.Version, DeviceID: "govault",
+	})
+	if err != nil {
+		return fmt.Errorf("sv2 connect: %w", err)
+	}
+	if err := client.OpenChannel(); err != nil {
+		client.Close()
+		return fmt.Errorf("sv2 open channel: %w", err)
+	}
+
+	a.svcMu.Lock()
+	a.sv2Client = client
+	a.svcMu.Unlock()
+
+	// Local V1 server, nil nodeClient — same shape as ordinary "proxy" mode:
+	// GoVault has no local node in this mode, the upstream SV2 connection is
+	// the only source of work and the only place shares get validated for
+	// real (locally it's just a sanity gate before forwarding).
+	coinDef := coin.Get(a.config.Mining.Coin)
+	srv := stratum.NewServer(
+		&a.config.Stratum,
+		&a.config.Mining,
+		&a.config.Vardiff,
+		nil,
+		a.log,
+		coinDef,
+	)
+	a.svcMu.Lock()
+	a.stratum = srv
+	a.svcMu.Unlock()
+
+	if err := sv2proxy.Wire(srv, client, 1); err != nil {
+		client.Close()
+		a.svcMu.Lock()
+		a.sv2Client = nil
+		a.svcMu.Unlock()
+		return fmt.Errorf("sv2proxy wire: %w", err)
+	}
+
+	a.wireStratumCallbacks()
+
+	if err := a.stratum.Start(); err != nil {
+		client.Close()
+		a.svcMu.Lock()
+		a.sv2Client = nil
+		a.svcMu.Unlock()
+		return err
+	}
+
+	a.log.Info("app", "stratum server started (sv2proxy mode)")
+	return nil
+}
+
 // startProxySplit runs dual-pool hashrate splitting (config.Proxy.Split):
 // Pool A is the top-level URL/WorkerName/Password fields, Pool B is
 // Split.PoolB. Both upstream connections are routed by proxysplit.Router,
@@ -995,6 +1096,8 @@ func (a *App) StopStratum() error {
 	a.upstream = nil
 	router := a.proxyRouter
 	a.proxyRouter = nil
+	sv2c := a.sv2Client
+	a.sv2Client = nil
 	mon := a.monitor
 	a.monitor = nil
 	zsub := a.zmq
@@ -1007,6 +1110,9 @@ func (a *App) StopStratum() error {
 	}
 	if router != nil {
 		router.Stop()
+	}
+	if sv2c != nil {
+		sv2c.Close()
 	}
 	if zsub != nil {
 		zsub.Stop()

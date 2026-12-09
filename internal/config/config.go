@@ -17,8 +17,12 @@ type Config struct {
 	Vardiff VardiffConfig `json:"vardiff"`
 	App     AppConfig     `json:"app"`
 	Proxy   ProxyConfig   `json:"proxy"`
+	// SV2Proxy configures "sv2proxy" mode — see SV2ProxyConfig's doc comment.
+	SV2Proxy SV2ProxyConfig `json:"sv2Proxy,omitempty"`
 
-	// MiningMode selects "solo" (local node) or "proxy" (upstream pool).
+	// MiningMode selects "solo" (local node), "proxy" (upstream V1 pool), or
+	// "sv2proxy" (upstream SV2 Mining Protocol pool, e.g. asicpool's "SV2
+	// Sovereign" — see SV2ProxyConfig).
 	MiningMode string `json:"miningMode"`
 
 	path string
@@ -42,6 +46,42 @@ type ProxyConfig struct {
 	// nil (the default/zero value) means existing single-pool configs are
 	// completely unaffected.
 	Split *SplitConfig `json:"split,omitempty"`
+}
+
+// SV2ProxyConfig configures "sv2proxy" mode: GoVault acts as a Stratum V2
+// Job Declaration Client (JDC) companion — a local ASIC still speaks plain
+// V1 to GoVault (same as "proxy" mode), but GoVault's OWN upstream
+// connection to the pool speaks SV2 Mining Protocol instead of V1. See
+// internal/sv2/docs/SV2_JDC_NOTES.md for the full picture; this mode wires
+// internal/sv2proxy.Wire, Mining Protocol only — the Job Declaration half
+// (JD field below) needs a local node to build its own templates/tx sets
+// from and currently has no lifecycle wiring in the live app (periodic
+// re-declaration on new blocks, etc.) — flagged as a known gap, not
+// silently half-implemented: JD.Enabled is accepted in config but
+// startSV2Proxy does not act on it yet.
+type SV2ProxyConfig struct {
+	Address string `json:"address"` // host:port of the pool's SV2 Mining Protocol listener
+	// AuthorityPubkey is the pool's published base58check pubkey string
+	// (e.g. from its admin panel / public config page) — pinned against on
+	// every connection; a mismatch is treated as a possible MITM and refused,
+	// never silently accepted. See sv2.DecodeAuthorityPubkeyBase58.
+	AuthorityPubkey string `json:"authorityPubkey"`
+	// PayoutAddress is this miner's own address — SOLO pools pay it
+	// directly on-chain (the whole point of SV2 Extended Channel SOLO, same
+	// non-custodial model V1 solo-direct-to-coinbase already uses). Becomes
+	// the wallet part of OpenExtendedMiningChannel's user_identity.
+	PayoutAddress string `json:"payoutAddress"`
+	WorkerName    string `json:"workerName,omitempty"`
+
+	JD *SV2JDConfig `json:"jd,omitempty"`
+}
+
+// SV2JDConfig configures the optional Job Declaration ("SV2 Sovereign")
+// half of sv2proxy mode. See SV2ProxyConfig's doc comment — accepted here
+// but not yet acted on by startSV2Proxy.
+type SV2JDConfig struct {
+	Enabled bool   `json:"enabled"`
+	Address string `json:"address"` // host:port of the pool's JD listener
 }
 
 // SplitConfig configures dual-pool hashrate splitting (shared proxy mode only).
@@ -253,6 +293,18 @@ func (c *Config) Validate() error {
 			if c.Proxy.Split.SplitPercentA < 1 || c.Proxy.Split.SplitPercentA > 99 {
 				return fmt.Errorf("split percentage must be between 1 and 99")
 			}
+		}
+	} else if c.MiningMode == "sv2proxy" {
+		// No local node requirement — same reasoning as "proxy" mode: this
+		// is a pure relay, GoVault's own node (if any) is irrelevant to it.
+		if c.SV2Proxy.Address == "" {
+			return fmt.Errorf("sv2proxy mode requires the pool's SV2 address (host:port)")
+		}
+		if c.SV2Proxy.AuthorityPubkey == "" {
+			return fmt.Errorf("sv2proxy mode requires the pool's authority pubkey")
+		}
+		if c.SV2Proxy.PayoutAddress == "" {
+			return fmt.Errorf("sv2proxy mode requires a payout address")
 		}
 	} else {
 		if c.Node.Port < 1 || c.Node.Port > 65535 {
