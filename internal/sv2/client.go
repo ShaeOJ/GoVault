@@ -65,6 +65,12 @@ type Client struct {
 	tr   *Transport
 	cfg  Config
 
+	// connected reflects the handshake+SetupConnection outcome: true from
+	// the moment Connect returns successfully, false once Run's read loop
+	// errors out or Close is called. Safe to read concurrently (e.g. from a
+	// status/dashboard goroutine) without touching mu.
+	connected atomic.Bool
+
 	mu               sync.Mutex
 	channelID        uint32
 	channelOpen      bool
@@ -75,6 +81,13 @@ type Client struct {
 	lastNBits        uint32
 	currentJob       *Job
 	pendingJobs      map[uint32]*Job // NewExtendedMiningJob with NTimeStart absent, awaiting a matching SetNewPrevHash
+
+	// customJobID/hasCustomJobID track the most recently activated Job
+	// Declaration job so handleNewExtendedMiningJob can recognize and
+	// ignore the pool's own wire echo of it — see that function's doc
+	// comment for why the echo can't just be treated like an ordinary job.
+	customJobID    uint32
+	hasCustomJobID bool
 
 	seq atomic.Uint32 // SubmitSharesExtended sequence_number counter
 
@@ -162,7 +175,7 @@ func Connect(cfg Config) (*Client, error) {
 	}
 
 	conn.SetDeadline(time.Time{}) // clear the dial-phase deadline; Run() manages its own
-	return &Client{
+	c := &Client{
 		conn:                 conn,
 		tr:                   tr,
 		cfg:                  cfg,
@@ -170,8 +183,14 @@ func Connect(cfg Config) (*Client, error) {
 		openChannelResultCh:  make(chan openChannelResult, 1),
 		setCustomJobResultCh: make(chan setCustomJobResult, 1),
 		pendingShares:        make(map[uint32]chan shareResult),
-	}, nil
+	}
+	c.connected.Store(true)
+	return c, nil
 }
+
+// IsConnected reports whether the handshake+SetupConnection succeeded and
+// Run's read loop hasn't errored out (or Close been called) since.
+func (c *Client) IsConnected() bool { return c.connected.Load() }
 
 // OpenChannel sends OpenExtendedMiningChannel and blocks for the response.
 // Call once, before Run.
@@ -259,6 +278,7 @@ func (c *Client) Run() error {
 	for {
 		frame, err := c.tr.ReadFrame()
 		if err != nil {
+			c.connected.Store(false)
 			return err
 		}
 		switch frame.MsgType {
@@ -290,6 +310,27 @@ func (c *Client) handleNewExtendedMiningJob(payload []byte) {
 	if err != nil {
 		return
 	}
+
+	// A pool echoes a just-redeemed custom job back as a REAL
+	// NewExtendedMiningJob frame too (confirmed against asicpool's actual
+	// sv2.Server/JDServer — jd_custom_job.go's handleSetCustomMiningJob
+	// calls the same ch.sendJob a normal broadcast job uses, it isn't just
+	// internal bookkeeping the way an earlier design assumption had it).
+	// Without this check, this generic path would re-derive PrevHash/NBits
+	// from c.lastPrevHash/c.lastNBits — state a custom job's own
+	// SetNewPrevHash-free activation never populates — producing a SECOND,
+	// potentially stale Job object that silently clobbers the correct one
+	// ActivateCustomJob already installed, and double-fires OnJob. Skip
+	// this echo entirely; ActivateCustomJob already did the real
+	// activation with the caller's own authoritative fields.
+	c.mu.Lock()
+	if c.hasCustomJobID && msg.JobID == c.customJobID {
+		c.hasCustomJobID = false
+		c.mu.Unlock()
+		return
+	}
+	c.mu.Unlock()
+
 	job := &Job{
 		ChannelID: msg.ChannelID, JobID: msg.JobID, Version: msg.Version,
 		VersionRollingAllowed: msg.VersionRollingAllowed,
@@ -405,6 +446,23 @@ func (c *Client) handleSetCustomMiningJobSuccess(payload []byte) {
 	if err != nil {
 		return
 	}
+
+	// Mark this job ID as an expected echo BEFORE handing the result back
+	// to SetCustomMiningJob's caller — not after, in ActivateCustomJob.
+	// asicpool writes SetCustomMiningJobSuccess then the echoed
+	// NewExtendedMiningJob on the SAME connection in that order
+	// (jd_custom_job.go's handleSetCustomMiningJob), and Run()'s single
+	// read loop processes frames strictly in wire order, so doing it here
+	// — synchronously, before the echo frame can possibly be read — closes
+	// a real race a live cross-check caught: if this bookkeeping instead
+	// waited for the caller's own later ActivateCustomJob call (a separate
+	// goroutine, with real scheduling/dispatch latency), the echo could
+	// arrive and be mishandled as a brand-new job first.
+	c.mu.Lock()
+	c.customJobID = msg.JobID
+	c.hasCustomJobID = true
+	c.mu.Unlock()
+
 	select {
 	case c.setCustomJobResultCh <- setCustomJobResult{success: msg}:
 	default:
@@ -532,5 +590,54 @@ func (c *Client) SetCustomMiningJob(token []byte, version uint32, prevHash []byt
 	}
 }
 
+// ActivateCustomJob makes a successfully-redeemed Job Declaration job (see
+// SetCustomMiningJob) this channel's CurrentJob and fires OnJob exactly like
+// a normal pool-broadcast job would. SetCustomMiningJobSuccess itself only
+// carries the job_id, so a caller building this Job via jd_client.go's
+// BuildDeclaredJob/DeclareJob must supply the same fields it declared and
+// call this once SetCustomMiningJob returns successfully — don't wait for
+// the job to "arrive" any other way.
+//
+// Real-server correction (found via a live cross-check against asicpool's
+// actual sv2.Server/JDServer, not assumed): an EARLIER version of this doc
+// comment claimed a custom job's content "never arrives back over the wire
+// on its own." That's wrong — asicpool's handleSetCustomMiningJob calls the
+// exact same ch.sendJob a normal broadcast job uses, so the pool also
+// echoes a real NewExtendedMiningJob frame for it. handleNewExtendedMiningJob
+// recognizes and ignores that echo (via customJobID/hasCustomJobID) so it
+// can't double-fire OnJob or clobber the correct state this call just set
+// with a second Job built from stale/zero lastPrevHash/lastNBits (a custom
+// job never goes through SetNewPrevHash, so that generic path's usual
+// assumption doesn't hold for it).
+//
+// This matters beyond just delivering the job to sv2proxy.Wire's existing
+// OnJob→BroadcastUpstreamJob path: without updating currentJob, a LATER
+// share forwarded for this job would have its version resolved against
+// whatever Mining-Protocol job happened to be active before this one — see
+// sv2proxy.Wire's OnShareForward, which reads CurrentJob().Version — a real
+// bug class this call exists specifically to prevent.
+func (c *Client) ActivateCustomJob(j *Job) {
+	c.mu.Lock()
+	c.currentJob = j
+	c.lastPrevHash = j.PrevHash
+	c.lastNBits = j.NBits
+	// customJobID/hasCustomJobID are NOT set here — handleSetCustomMiningJobSuccess
+	// already sets them, synchronously, before this call can possibly run (see
+	// that function's doc comment for why that ordering matters and this one
+	// doesn't duplicate it).
+	// A redeemed custom job supersedes anything still pending from the
+	// ordinary job-broadcast stream — same reasoning handleSetNewPrevHash
+	// already applies when an actual SetNewPrevHash arrives.
+	c.pendingJobs = make(map[uint32]*Job)
+	c.mu.Unlock()
+
+	if c.OnJob != nil {
+		c.OnJob(j)
+	}
+}
+
 // Close closes the underlying connection.
-func (c *Client) Close() error { return c.conn.Close() }
+func (c *Client) Close() error {
+	c.connected.Store(false)
+	return c.conn.Close()
+}

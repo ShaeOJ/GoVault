@@ -82,6 +82,14 @@ type SV2ProxyConfig struct {
 type SV2JDConfig struct {
 	Enabled bool   `json:"enabled"`
 	Address string `json:"address"` // host:port of the pool's JD listener
+
+	// PoolTipSats is how much of each declared block's value this JDC
+	// offers the pool's own output — per spec, a JDC may under-allocate
+	// this (the pool's only recourse is pricing that job less, not outright
+	// rejection), which is what makes this mode "sovereign" rather than
+	// just non-custodial-with-extra-steps. Must be at least 1 (the pool
+	// rejects a literal zero); defaults to 1 if left at the zero value.
+	PoolTipSats int64 `json:"poolTipSats,omitempty"`
 }
 
 // SplitConfig configures dual-pool hashrate splitting (shared proxy mode only).
@@ -256,6 +264,7 @@ func (c *Config) Update(newCfg *Config) error {
 	c.Vardiff = newCfg.Vardiff
 	c.App = newCfg.App
 	c.Proxy = newCfg.Proxy
+	c.SV2Proxy = newCfg.SV2Proxy
 	c.MiningMode = newCfg.MiningMode
 	c.mu.Unlock()
 	return c.Save()

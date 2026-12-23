@@ -1,6 +1,7 @@
 package sv2
 
 import (
+	"bytes"
 	"net"
 	"sync"
 	"testing"
@@ -309,6 +310,156 @@ func TestClientActivatesFutureJobViaSetNewPrevHash(t *testing.T) {
 
 	if err := <-serverErrCh; err != nil {
 		t.Fatalf("server side: %v", err)
+	}
+}
+
+// TestClientIgnoresPoolEchoOfActivatedCustomJob is a regression test for a
+// real bug a live cross-check against asicpool's actual sv2.Server/JDServer
+// found: the pool echoes a just-redeemed custom job back as a genuine
+// NewExtendedMiningJob frame (ch.sendJob is the same call path a normal
+// broadcast job uses), which — before customJobID/hasCustomJobID existed —
+// made handleNewExtendedMiningJob build a SECOND Job from stale
+// lastPrevHash/lastNBits (a custom job never goes through SetNewPrevHash,
+// so that state was never populated for it) and silently clobber the
+// correct one ActivateCustomJob had just installed, while also double-
+// firing OnJob.
+func TestClientIgnoresPoolEchoOfActivatedCustomJob(t *testing.T) {
+	srv := startTestServer(t)
+	defer srv.listener.Close()
+
+	serverErrCh := make(chan error, 1)
+	go func() {
+		tr, err := srv.acceptAndHandshake()
+		if err != nil {
+			serverErrCh <- err
+			return
+		}
+		readAndDecodeSetupConnection(tr)
+		scsBytes, _ := (&SetupConnectionSuccess{SelectedVersion: 2}).Encode()
+		tr.WriteFrame(&Frame{MsgType: MsgSetupConnectionSuccess, Payload: scsBytes})
+
+		openReq, _ := readAndDecodeOpenExtendedMiningChannel(tr)
+		successBytes, _ := (&OpenExtendedMiningChannelSuccess{
+			RequestID: openReq.RequestID, ChannelID: 7, Target: mustU256(0x00),
+			ExtranonceSize: 4, ExtranoncePrefix: []byte{0x01, 0x02, 0x03, 0x04},
+		}).Encode()
+		tr.WriteFrame(&Frame{ChannelMsg: true, MsgType: MsgOpenExtendedMiningChannelSuccess, Payload: successBytes})
+
+		// Real server wire order (asicpool's handleSetCustomMiningJob):
+		// SetCustomMiningJobSuccess first, then the job echoed as a genuine
+		// NewExtendedMiningJob on the SAME connection — sent back to back,
+		// deliberately with no delay between them, to exercise the actual
+		// race the cross-check found rather than one slowed down enough to
+		// hide it.
+		if _, err := tr.ReadFrame(); err != nil { // the SetCustomMiningJob request itself
+			serverErrCh <- err
+			return
+		}
+		// RequestID is always 1 for this message — see Client.SetCustomMiningJob.
+		// No Encode exists for this type (production code only decodes it,
+		// since a real client never sends one) — build the 3xU32 wire
+		// layout directly, same reasoning encodeTestJob's doc comment gives.
+		w := newWriter()
+		w.U32(7)  // ChannelID
+		w.U32(1)  // RequestID
+		w.U32(77) // JobID
+		successBytes2 := w.Bytes()
+		tr.WriteFrame(&Frame{ChannelMsg: true, MsgType: MsgSetCustomMiningJobSuccess, Payload: successBytes2})
+
+		// The pool's echo of the redeemed job: same JobID, NTimeStart
+		// present (immediate activation, same as a real custom job), but
+		// deliberately a DIFFERENT CoinbaseTxPrefix than what was really
+		// declared — if this gets activated instead of being ignored, the
+		// mismatch is how the test catches it.
+		ntime := uint32(999)
+		echoBytes, _ := encodeTestJob(&NewExtendedMiningJob{
+			ChannelID: 7, JobID: 77, NTimeStart: &ntime, Version: 0x20000000,
+			CoinbaseTxPrefix: []byte{0xEE, 0xEE}, CoinbaseTxSuffix: []byte{0xEE, 0xEE},
+		})
+		tr.WriteFrame(&Frame{ChannelMsg: true, MsgType: MsgNewExtendedMiningJob, Payload: echoBytes})
+		time.Sleep(50 * time.Millisecond)
+		serverErrCh <- nil
+	}()
+
+	client, err := Connect(Config{
+		Address: srv.listener.Addr().String(), AuthorityPubkeyX: srv.responder.pubX(),
+		UserIdentity: "bc1qtest.worker1", NominalHashRate: 1e12,
+	})
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer client.Close()
+	if err := client.OpenChannel(); err != nil {
+		t.Fatalf("OpenChannel: %v", err)
+	}
+
+	var mu sync.Mutex
+	var onJobCount int
+	client.OnJob = func(j *Job) {
+		mu.Lock()
+		onJobCount++
+		mu.Unlock()
+	}
+	go client.Run()
+
+	jobID, err := client.SetCustomMiningJob(
+		[]byte{0x01}, 0x20000000, bytes.Repeat([]byte{0xab}, 32), 123, 0x1d00ffff,
+		2, []byte{0x50}, 0xffffffff, []byte{0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 0, nil,
+	)
+	if err != nil {
+		t.Fatalf("SetCustomMiningJob: %v", err)
+	}
+	realJob := &Job{
+		JobID: jobID, Version: 0x20000000, PrevHash: bytes.Repeat([]byte{0xab}, 32),
+		NTimeStart: 123, NBits: 0x1d00ffff,
+		CoinbaseTxPrefix: []byte{0x01}, CoinbaseTxSuffix: []byte{0x02},
+	}
+	client.ActivateCustomJob(realJob)
+
+	if err := <-serverErrCh; err != nil {
+		t.Fatalf("server side: %v", err)
+	}
+	time.Sleep(20 * time.Millisecond) // let the echo, if mishandled, finish propagating
+
+	mu.Lock()
+	count := onJobCount
+	mu.Unlock()
+	if count != 1 {
+		t.Fatalf("OnJob fired %d times, want exactly 1 (the pool's echo of the custom job must be ignored)", count)
+	}
+	if got := client.CurrentJob(); got != realJob {
+		t.Fatalf("CurrentJob() = %+v, want the real activated job unchanged (echo must not clobber it)", got)
+	}
+}
+
+func TestClientActivateCustomJobUpdatesCurrentJobAndFiresOnJob(t *testing.T) {
+	c := &Client{pendingJobs: map[uint32]*Job{99: {JobID: 99}}}
+
+	var gotFromCallback *Job
+	c.OnJob = func(j *Job) { gotFromCallback = j }
+
+	customJob := &Job{
+		JobID: 42, Version: 0x20000000, PrevHash: bytes.Repeat([]byte{0xab}, 32),
+		NTimeStart: 123, NBits: 0x1d00ffff,
+		CoinbaseTxPrefix: []byte{0x01}, CoinbaseTxSuffix: []byte{0x02},
+	}
+	c.ActivateCustomJob(customJob)
+
+	if got := c.CurrentJob(); got != customJob {
+		t.Fatalf("CurrentJob() = %+v, want the activated custom job", got)
+	}
+	if gotFromCallback != customJob {
+		t.Fatalf("OnJob callback did not receive the activated custom job")
+	}
+	c.mu.Lock()
+	pendingLeft := len(c.pendingJobs)
+	lastPrevHash := c.lastPrevHash
+	c.mu.Unlock()
+	if pendingLeft != 0 {
+		t.Fatalf("expected ActivateCustomJob to clear stale pending jobs, %d remain", pendingLeft)
+	}
+	if !bytes.Equal(lastPrevHash, customJob.PrevHash) {
+		t.Fatalf("lastPrevHash not updated from the custom job")
 	}
 }
 

@@ -18,6 +18,7 @@ import (
 	"govault/internal/coin"
 	"govault/internal/config"
 	"govault/internal/database"
+	"govault/internal/devfee"
 	"govault/internal/logger"
 	"govault/internal/miner"
 	"govault/internal/node"
@@ -55,6 +56,15 @@ type App struct {
 	// Mining Protocol instead of V1. nil in every other mode. See
 	// internal/sv2proxy.Wire and startSV2Proxy.
 	sv2Client *sv2.Client
+
+	// jdClient is set instead of/alongside sv2Client when sv2proxy mode also
+	// has config.SV2Proxy.JD.Enabled — GoVault declares its own jobs to the
+	// pool's Job Declaration port and redeems them on sv2Client, rather than
+	// just mining whatever the pool broadcasts. nil whenever JD isn't
+	// configured. See jd.go (startJDLifecycle) and a.monitor, reused here
+	// for JD's own "re-declare on every new block" trigger exactly like
+	// solo mode's block-notification wiring.
+	jdClient *sv2.JDClient
 
 	// svcMu protects stratum, upstream, proxyRouter, and monitor pointers
 	// which are written by Start/StopStratum and read from statsLoop + Wails
@@ -555,6 +565,12 @@ func (a *App) startProxy() error {
 	if proxyCfg.WorkerName == "" {
 		return fmt.Errorf("proxy worker name not configured")
 	}
+	// GoVault's 1% dev/pool-support fee (internal/devfee) — only wired for
+	// the plain single-pool path; a user's own dual-pool Split already
+	// returned above, so combining Split + devfee isn't attempted here.
+	if devfee.Enabled(a.config.Mining.Coin) {
+		return a.startProxyWithDevFee()
+	}
 
 	password := proxyCfg.Password
 	if password == "" {
@@ -693,6 +709,89 @@ func (a *App) startProxy() error {
 	return nil
 }
 
+// startProxyWithDevFee runs ordinary single-pool "proxy" mode with GoVault's
+// 1% dev/pool-support fee (see internal/devfee's doc comment) time-sliced in
+// via the SAME mechanism dual-pool hashrate splitting already uses
+// (internal/proxysplit.Router): a second connection to the user's own pool
+// URL, authorized under devfee.Address[coin] instead of the user's own
+// worker, gets ~1% of jobs via the router's existing weighted-random
+// per-job pool selection — no new switching logic, just a second
+// upstream.Client and a 99/1 Router instead of a single raw client. Only
+// reached from startProxy when devfee.Enabled is true for the configured
+// coin (so a coin with no configured fee address behaves exactly as before).
+func (a *App) startProxyWithDevFee() error {
+	proxyCfg := a.config.Proxy
+	password := proxyCfg.Password
+	if password == "" {
+		password = "x"
+	}
+	feeAddr := devfee.Address[a.config.Mining.Coin]
+
+	a.log.Infof("app", "starting stratum (proxy) → %s worker=%s + %d%% dev/pool-support fee → %s",
+		proxyCfg.URL, proxyCfg.WorkerName, devfee.PercentWhole, feeAddr)
+
+	clientUser := upstream.NewClient(proxyCfg.URL, proxyCfg.WorkerName, password, a.log)
+	if err := clientUser.Connect(); err != nil {
+		return fmt.Errorf("upstream connect: %w", err)
+	}
+	clientFee := upstream.NewClient(proxyCfg.URL, feeAddr+".govault-devfee", "x", a.log)
+	if err := clientFee.Connect(); err != nil {
+		clientUser.Stop()
+		return fmt.Errorf("devfee upstream connect: %w", err)
+	}
+
+	coinDef := coin.Get(a.config.Mining.Coin)
+	srv := stratum.NewServer(
+		&a.config.Stratum,
+		&a.config.Mining,
+		&a.config.Vardiff,
+		nil, // no local node
+		a.log,
+		coinDef,
+	)
+
+	router := proxysplit.NewRouter(a.log, srv, 100-devfee.PercentWhole, clientUser, clientFee)
+	if err := router.Start(proxysplit.LabelA); err != nil {
+		clientUser.Stop()
+		clientFee.Stop()
+		return fmt.Errorf("start devfee router: %w", err)
+	}
+
+	a.svcMu.Lock()
+	a.stratum = srv
+	a.proxyRouter = router
+	a.svcMu.Unlock()
+
+	a.wireStratumCallbacks()
+
+	router.OnBroadcastJob = func(label string, params *upstream.JobParams) {
+		a.updateNetworkDiffFromNBits(params.NBits)
+		if params.CleanJobs {
+			a.netMu.Lock()
+			a.blockHeight++
+			h := a.blockHeight
+			a.netMu.Unlock()
+			a.emit("node:new-block", map[string]interface{}{
+				"height": h,
+			})
+		}
+	}
+
+	a.stratum.OnShareForward = router.SubmitShare
+
+	if err := a.stratum.Start(); err != nil {
+		router.Stop()
+		a.svcMu.Lock()
+		a.stratum = nil
+		a.proxyRouter = nil
+		a.svcMu.Unlock()
+		return err
+	}
+
+	a.log.Info("app", "stratum server started (proxy mode + devfee)")
+	return nil
+}
+
 // startSV2Proxy runs "sv2proxy" mode (config.SV2Proxy): a local ASIC still
 // speaks plain V1 to GoVault exactly like ordinary "proxy" mode, but
 // GoVault's own upstream connection speaks SV2 Mining Protocol instead of
@@ -702,13 +801,10 @@ func (a *App) startProxy() error {
 // counterpart of the manual cross-check scripts that already proved this
 // path works against a real pool (see internal/sv2/docs/SV2_JDC_NOTES.md).
 //
-// Mining Protocol only — config.SV2Proxy.JD is accepted but NOT acted on
-// here (see SV2ProxyConfig's doc comment for why: Job Declaration needs a
-// local node to build its own templates/tx sets from, plus ongoing
-// lifecycle wiring — periodic re-declaration on new blocks — that doesn't
-// exist in the live app yet). That's deliberately out of scope for this
-// function; it only wires up what's needed to mine through a pool's SV2
-// Mining Protocol port.
+// When config.SV2Proxy.JD.Enabled is also set, startJDLifecycle takes over
+// supplying this channel's jobs (declared by GoVault itself and redeemed via
+// SetCustomMiningJob) instead of just mining whatever the pool broadcasts
+// over the plain Mining Protocol stream — see jd.go.
 func (a *App) startSV2Proxy() error {
 	sv2Cfg := a.config.SV2Proxy
 	if sv2Cfg.Address == "" || sv2Cfg.AuthorityPubkey == "" || sv2Cfg.PayoutAddress == "" {
@@ -730,7 +826,7 @@ func (a *App) startSV2Proxy() error {
 	client, err := sv2.Connect(sv2.Config{
 		Address: sv2Cfg.Address, AuthorityPubkeyX: pubX,
 		UserIdentity: userIdentity, NominalHashRate: 1e9,
-		Vendor: "govault", HardwareVersion: "jdc", Firmware: version.Version, DeviceID: "govault",
+		Vendor: "TheVault", HardwareVersion: "v1.01", Firmware: "SV2", DeviceID: "govault",
 	})
 	if err != nil {
 		return fmt.Errorf("sv2 connect: %w", err)
@@ -777,6 +873,22 @@ func (a *App) startSV2Proxy() error {
 		a.sv2Client = nil
 		a.svcMu.Unlock()
 		return err
+	}
+
+	if sv2Cfg.JD != nil && sv2Cfg.JD.Enabled {
+		if err := a.startJDLifecycle(sv2Cfg, client, pubX, userIdentity); err != nil {
+			// JD was explicitly asked for — a silent fall-back to
+			// Mining-Protocol-only would hide a real misconfiguration, so
+			// this tears the whole connection down rather than leaving the
+			// operator thinking JD is active when it isn't.
+			a.stratum.Stop()
+			client.Close()
+			a.svcMu.Lock()
+			a.sv2Client = nil
+			a.stratum = nil
+			a.svcMu.Unlock()
+			return fmt.Errorf("sv2 JD: %w", err)
+		}
 	}
 
 	a.log.Info("app", "stratum server started (sv2proxy mode)")
@@ -1098,6 +1210,8 @@ func (a *App) StopStratum() error {
 	a.proxyRouter = nil
 	sv2c := a.sv2Client
 	a.sv2Client = nil
+	jdc := a.jdClient
+	a.jdClient = nil
 	mon := a.monitor
 	a.monitor = nil
 	zsub := a.zmq
@@ -1113,6 +1227,9 @@ func (a *App) StopStratum() error {
 	}
 	if sv2c != nil {
 		sv2c.Close()
+	}
+	if jdc != nil {
+		jdc.Close()
 	}
 	if zsub != nil {
 		zsub.Stop()
@@ -1769,9 +1886,20 @@ func (a *App) TestUpstreamConnection(url, worker, password string) map[string]in
 func (a *App) GetUpstreamStatus() map[string]interface{} {
 	a.svcMu.RLock()
 	uc := a.upstream
+	sv2c := a.sv2Client
 	router := a.proxyRouter
 	srv := a.stratum
 	a.svcMu.RUnlock()
+
+	if sv2c != nil {
+		channelID, _, extranonceSize := sv2c.ChannelInfo()
+		return map[string]interface{}{
+			"connected":      sv2c.IsConnected(),
+			"mode":           "sv2proxy",
+			"channelID":      channelID,
+			"extranonceSize": extranonceSize,
+		}
+	}
 
 	if router != nil {
 		clientA := router.Client(proxysplit.LabelA)

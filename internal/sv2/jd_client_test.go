@@ -2,6 +2,7 @@ package sv2
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"net"
@@ -307,7 +308,7 @@ func TestBuildDeclaredJob(t *testing.T) {
 		},
 	}
 
-	prefix, suffix, wtxidList, err := BuildDeclaredJob(tmpl, poolScript, 1000, ownScript, 8)
+	prefix, suffix, scriptSig, wtxidList, err := BuildDeclaredJob(tmpl, poolScript, 1000, ownScript, 8)
 	if err != nil {
 		t.Fatalf("BuildDeclaredJob: %v", err)
 	}
@@ -318,6 +319,9 @@ func TestBuildDeclaredJob(t *testing.T) {
 	}
 	if prefix[4] != 0x01 {
 		t.Fatalf("input count: got %#x, want 0x01", prefix[4])
+	}
+	if !bytes.Equal(prefix[4+1+36+1:], scriptSig) {
+		t.Fatalf("returned scriptSig doesn't match the tail of prefix: scriptSig=%x prefix=%x", scriptSig, prefix)
 	}
 
 	outputs, err := parseTestCoinbaseSuffixOutputs(suffix)
@@ -345,7 +349,7 @@ func TestBuildDeclaredJob(t *testing.T) {
 
 func TestBuildDeclaredJobRejectsZeroPoolTip(t *testing.T) {
 	tmpl := &node.BlockTemplate{Height: 1, CoinbaseValue: 5000000000}
-	if _, _, _, err := BuildDeclaredJob(tmpl, buildTestOutputScript(0x01), 0, buildTestOutputScript(0x02), 8); err == nil {
+	if _, _, _, _, err := BuildDeclaredJob(tmpl, buildTestOutputScript(0x01), 0, buildTestOutputScript(0x02), 8); err == nil {
 		t.Fatal("expected an error for a zero pool tip (the pool rejects a zero-value payout output)")
 	}
 }
@@ -412,5 +416,67 @@ func mustReverseHexTo32ForTest(displayHex string) []byte {
 	}
 	reverseInPlace(b)
 	return b
+}
+
+func TestSplitDeclaredCoinbaseSuffixRoundTrip(t *testing.T) {
+	tmpl := &node.BlockTemplate{Height: 800000, CoinbaseValue: 5000000000}
+	poolScript := buildTestOutputScript(0x01)
+	ownScript := buildTestOutputScript(0x02)
+	_, suffix, _, _, err := BuildDeclaredJob(tmpl, poolScript, 1000, ownScript, 8)
+	if err != nil {
+		t.Fatalf("BuildDeclaredJob: %v", err)
+	}
+
+	nSequence, outputsBlob, locktime, err := SplitDeclaredCoinbaseSuffix(suffix)
+	if err != nil {
+		t.Fatalf("SplitDeclaredCoinbaseSuffix: %v", err)
+	}
+	if nSequence != 0xffffffff {
+		t.Fatalf("nSequence = %#x, want 0xffffffff", nSequence)
+	}
+	if locktime != 0 {
+		t.Fatalf("locktime = %d, want 0", locktime)
+	}
+	// Reassembling nSequence+outputsBlob+locktime in the same layout must
+	// reproduce the original suffix exactly — this is what a caller does to
+	// confirm the split didn't lose or misplace any bytes.
+	var reassembled []byte
+	reassembled = append(reassembled, 0xff, 0xff, 0xff, 0xff)
+	reassembled = append(reassembled, outputsBlob...)
+	reassembled = append(reassembled, 0x00, 0x00, 0x00, 0x00)
+	if !bytes.Equal(reassembled, suffix) {
+		t.Fatalf("reassembled suffix mismatch:\n got  %x\n want %x", reassembled, suffix)
+	}
+
+	script, err := ParseFirstOutputScript(outputsBlob)
+	if err != nil {
+		t.Fatalf("ParseFirstOutputScript: %v", err)
+	}
+	if !bytes.Equal(script, poolScript) {
+		t.Fatalf("ParseFirstOutputScript = %x, want pool script %x", script, poolScript)
+	}
+}
+
+func TestParseFirstOutputScriptMatchesAllocateTokenShape(t *testing.T) {
+	// AllocateMiningJobTokenSuccess.CoinbaseTxOutputs is documented as the
+	// same CompactSize-prefixed consensus output sequence BuildDeclaredJob's
+	// suffix carries — build one the same way jd_server.go would (a single
+	// output paying the pool) and confirm ParseFirstOutputScript recovers it.
+	script := buildTestOutputScript(0x03)
+	var blob []byte
+	blob = appendCompactSizeSV2(blob, 1) // 1 output
+	valBytes := make([]byte, 8)
+	binary.LittleEndian.PutUint64(valBytes, 0) // value irrelevant to this parse
+	blob = append(blob, valBytes...)
+	blob = appendCompactSizeSV2(blob, uint64(len(script)))
+	blob = append(blob, script...)
+
+	got, err := ParseFirstOutputScript(blob)
+	if err != nil {
+		t.Fatalf("ParseFirstOutputScript: %v", err)
+	}
+	if !bytes.Equal(got, script) {
+		t.Fatalf("got %x, want %x", got, script)
+	}
 }
 

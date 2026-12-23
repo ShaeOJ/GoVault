@@ -267,19 +267,27 @@ type coinbaseOutput struct {
 // reported) — the scriptSig length byte has to account for it even though
 // the actual bytes aren't inserted until later, same reasoning as every
 // other coinbase1/2 split in this codebase.
+//
+// The returned scriptSig is the SAME bytes embedded in coinbaseTxPrefix,
+// surfaced separately because SetCustomMiningJob's own CoinbasePrefix field
+// (redeeming this declaration on the Mining Protocol connection) wants just
+// the scriptSig alone — no version/input-count/prevout/length-byte wrapper,
+// a genuinely different shape than DeclareMiningJob.CoinbaseTxPrefix. See
+// asicpool's jd_custom_job.go buildJobFromCustomMiningJob, the authoritative
+// consumer this must match byte-for-byte.
 func BuildDeclaredJob(tmpl *node.BlockTemplate, poolRequiredOutputScript []byte, poolTipSats int64,
-	ownPayoutScript []byte, extranonceReserve int) (coinbaseTxPrefix, coinbaseTxSuffix []byte, wtxidList [][]byte, err error) {
+	ownPayoutScript []byte, extranonceReserve int) (coinbaseTxPrefix, coinbaseTxSuffix, scriptSig []byte, wtxidList [][]byte, err error) {
 	if poolTipSats <= 0 {
-		return nil, nil, nil, fmt.Errorf("sv2: poolTipSats must be positive (pool rejects a zero-value payout output)")
+		return nil, nil, nil, nil, fmt.Errorf("sv2: poolTipSats must be positive (pool rejects a zero-value payout output)")
 	}
 	if poolTipSats > tmpl.CoinbaseValue {
-		return nil, nil, nil, fmt.Errorf("sv2: poolTipSats (%d) exceeds the block's total coinbase value (%d)", poolTipSats, tmpl.CoinbaseValue)
+		return nil, nil, nil, nil, fmt.Errorf("sv2: poolTipSats (%d) exceeds the block's total coinbase value (%d)", poolTipSats, tmpl.CoinbaseValue)
 	}
 
-	scriptSig := buildDeclareScriptSig(tmpl.Height)
+	scriptSig = buildDeclareScriptSig(tmpl.Height)
 	scriptSigLen := len(scriptSig) + extranonceReserve
 	if scriptSigLen > 100 {
-		return nil, nil, nil, fmt.Errorf("sv2: scriptSig length %d exceeds the 100-byte consensus limit", scriptSigLen)
+		return nil, nil, nil, nil, fmt.Errorf("sv2: scriptSig length %d exceeds the 100-byte consensus limit", scriptSigLen)
 	}
 
 	var prefix []byte
@@ -332,13 +340,13 @@ func BuildDeclaredJob(tmpl *node.BlockTemplate, poolRequiredOutputScript []byte,
 		}
 		b, decErr := hex.DecodeString(hashHex)
 		if decErr != nil {
-			return nil, nil, nil, fmt.Errorf("sv2: decode tx %d hash %q: %w", i, hashHex, decErr)
+			return nil, nil, nil, nil, fmt.Errorf("sv2: decode tx %d hash %q: %w", i, hashHex, decErr)
 		}
 		reverseInPlace(b)
 		wtxidList[i] = b
 	}
 
-	return prefix, suffix, wtxidList, nil
+	return prefix, suffix, scriptSig, wtxidList, nil
 }
 
 // TxRawBytesProvider returns a TxDataProvider that serves transactions
@@ -353,6 +361,81 @@ func TxRawBytesProvider(tmpl *node.BlockTemplate) TxDataProvider {
 			return nil, fmt.Errorf("sv2: position %d out of range (%d transactions)", position, len(tmpl.Transactions))
 		}
 		return hex.DecodeString(tmpl.Transactions[position].Data)
+	}
+}
+
+// SplitDeclaredCoinbaseSuffix recovers the three discrete pieces
+// SetCustomMiningJob's own fields need (CoinbaseTxInputNSequence,
+// CoinbaseTxOutputs, CoinbaseTxLocktime) from a coinbaseTxSuffix this
+// package built via BuildDeclaredJob. Relies on BuildDeclaredJob's own fixed
+// layout (4-byte nSequence, then the CompactSize-prefixed outputs blob, then
+// a 4-byte locktime) rather than re-parsing CompactSize generically — safe
+// ONLY for a suffix this package produced itself, not an arbitrary one from
+// elsewhere.
+func SplitDeclaredCoinbaseSuffix(suffix []byte) (nSequence uint32, outputsBlob []byte, locktime uint32, err error) {
+	if len(suffix) < 8 {
+		return 0, nil, 0, fmt.Errorf("sv2: coinbaseTxSuffix too short (%d bytes)", len(suffix))
+	}
+	nSequence = binary.LittleEndian.Uint32(suffix[:4])
+	outputsBlob = suffix[4 : len(suffix)-4]
+	locktime = binary.LittleEndian.Uint32(suffix[len(suffix)-4:])
+	return nSequence, outputsBlob, locktime, nil
+}
+
+// ParseFirstOutputScript reads just the first output's scriptPubKey out of
+// an AllocateMiningJobTokenSuccess.CoinbaseTxOutputs blob (CompactSize count
+// + repeated value(8 LE)+CompactSize(scriptlen)+script, same consensus
+// output-serialization BuildDeclaredJob's own suffix uses) — this is the
+// pool's mandatory payout destination a declaration's first output must pay,
+// per jd_client.go's AllocateToken doc comment.
+func ParseFirstOutputScript(coinbaseTxOutputs []byte) (script []byte, err error) {
+	count, n, err := readCompactSizeSV2(coinbaseTxOutputs)
+	if err != nil {
+		return nil, fmt.Errorf("sv2: read output count: %w", err)
+	}
+	if count == 0 {
+		return nil, fmt.Errorf("sv2: coinbaseTxOutputs has zero outputs")
+	}
+	rest := coinbaseTxOutputs[n:]
+	if len(rest) < 8 {
+		return nil, fmt.Errorf("sv2: truncated output value")
+	}
+	rest = rest[8:] // value (unused here)
+	scriptLen, n2, err := readCompactSizeSV2(rest)
+	if err != nil {
+		return nil, fmt.Errorf("sv2: read script length: %w", err)
+	}
+	rest = rest[n2:]
+	if uint64(len(rest)) < scriptLen {
+		return nil, fmt.Errorf("sv2: truncated output script")
+	}
+	return rest[:scriptLen], nil
+}
+
+// readCompactSizeSV2 is appendCompactSizeSV2's inverse — returns the decoded
+// value and how many bytes it consumed.
+func readCompactSizeSV2(b []byte) (value uint64, consumed int, err error) {
+	if len(b) == 0 {
+		return 0, 0, fmt.Errorf("sv2: empty input")
+	}
+	switch {
+	case b[0] < 0xfd:
+		return uint64(b[0]), 1, nil
+	case b[0] == 0xfd:
+		if len(b) < 3 {
+			return 0, 0, fmt.Errorf("sv2: truncated 0xfd compact size")
+		}
+		return uint64(binary.LittleEndian.Uint16(b[1:3])), 3, nil
+	case b[0] == 0xfe:
+		if len(b) < 5 {
+			return 0, 0, fmt.Errorf("sv2: truncated 0xfe compact size")
+		}
+		return uint64(binary.LittleEndian.Uint32(b[1:5])), 5, nil
+	default:
+		if len(b) < 9 {
+			return 0, 0, fmt.Errorf("sv2: truncated 0xff compact size")
+		}
+		return binary.LittleEndian.Uint64(b[1:9]), 9, nil
 	}
 }
 
