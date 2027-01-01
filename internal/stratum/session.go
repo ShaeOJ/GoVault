@@ -23,20 +23,31 @@ const idleDisconnectTimeout = 30 * time.Minute
 
 // Session represents a single miner connection.
 type Session struct {
-	ID           string
-	conn         net.Conn
-	server       *Server
-	extranonce1  string
-	remoteIP     string
-	subscribed   bool
-	authorized   bool
-	workerName   string
-	userAgent    string
-	currentDiff  float64
-	connectedAt  time.Time
-	lastActivity time.Time
-	reader       *bufio.Reader
-	writeMu      sync.Mutex
+	ID          string
+	conn        net.Conn
+	server      *Server
+	extranonce1 string
+	// coinbaseSuffix is this session's share of a shared sv2proxy upstream
+	// channel's extranonce space, when the server can't extend the
+	// REPORTED extranonce1 without breaking ASIC firmware that hardcodes a
+	// 4-byte-extranonce1 assumption (see SetProxyMode's doc comment). Baked
+	// onto the tail of job.Coinbase1 instead — every real Stratum V1
+	// implementation already treats Coinbase1/Coinbase2 as opaque blobs it
+	// never inspects the length of, unlike extranonce1, so this is
+	// invisible to the miner while still giving each local session its own
+	// disjoint slice of the upstream channel's nonce space. Empty string
+	// outside that one case (proxyPrefixBytes > 0).
+	coinbaseSuffix string
+	remoteIP       string
+	subscribed     bool
+	authorized     bool
+	workerName     string
+	userAgent      string
+	currentDiff    float64
+	connectedAt    time.Time
+	lastActivity   time.Time
+	reader         *bufio.Reader
+	writeMu        sync.Mutex
 
 	vardiffState *VardiffState
 
@@ -72,7 +83,7 @@ type Session struct {
 	spamGuard  *spamGuard
 }
 
-func newSession(id string, conn net.Conn, server *Server, extranonce1 string) *Session {
+func newSession(id string, conn net.Conn, server *Server, extranonce1, coinbaseSuffix string) *Session {
 	now := time.Now()
 	cfg := server.config
 
@@ -93,16 +104,17 @@ func newSession(id string, conn net.Conn, server *Server, extranonce1 string) *S
 	}
 
 	return &Session{
-		ID:           id,
-		conn:         conn,
-		server:       server,
-		extranonce1:  extranonce1,
-		currentDiff:  server.vardiffMgr.StartDiff(),
-		connectedAt:  now,
-		lastActivity: now,
-		reader:       bufio.NewReaderSize(conn, 4096),
-		msgLimiter:   newMsgLimiter(msgRate, msgBurst),
-		spamGuard:    newSpamGuard(invalidWindow, invalidThreshold),
+		ID:             id,
+		conn:           conn,
+		server:         server,
+		extranonce1:    extranonce1,
+		coinbaseSuffix: coinbaseSuffix,
+		currentDiff:    server.vardiffMgr.StartDiff(),
+		connectedAt:    now,
+		lastActivity:   now,
+		reader:         bufio.NewReaderSize(conn, 4096),
+		msgLimiter:     newMsgLimiter(msgRate, msgBurst),
+		spamGuard:      newSpamGuard(invalidWindow, invalidThreshold),
 	}
 }
 
@@ -799,7 +811,12 @@ func (s *Session) handleSubmit(req *Request) {
 		s.server.proxySharesIn.Add(1)
 	}
 
-	result, stratumErr := s.server.shareValidator.ValidateShare(s.extranonce1, sub)
+	// coinbaseSuffix was appended to Coinbase1's tail when this job was sent
+	// (see sendNotify), so it has to land in the same position here —
+	// ValidateShare builds coinbaseHex as job.Coinbase1+extranonce1+en2+
+	// job.Coinbase2, so prepending it to the extranonce1 argument (rather
+	// than extranonce1 itself changing) reproduces that exact byte layout.
+	result, stratumErr := s.server.shareValidator.ValidateShare(s.coinbaseSuffix+s.extranonce1, sub)
 	if stratumErr != nil {
 		s.sendResponse(req.ID, false, stratumErr)
 
@@ -981,9 +998,13 @@ func (s *Session) handleSubmit(req *Request) {
 					accepted, reason = s.server.OnShareForward(s.workerName, jobID, realEN2, ntime, nonce, versionBits)
 				}
 			} else {
-				// Shared upstream: reconstruct full EN2 with the miner's EN1 prefix.
-				minerPrefix := s.extranonce1[len(s.server.upstreamEN1):]
-				fullEN2 := minerPrefix + en2
+				// Shared upstream: reconstruct the upstream channel's full EN2
+				// (prefixBytes-worth of this session's own identity + the
+				// miner's own EN2) — coinbaseSuffix IS that identity slice now
+				// (see Session.coinbaseSuffix's doc comment); it's no longer
+				// recoverable by slicing s.extranonce1, which is just the
+				// upstream channel's own prefix now, not prefix+suffix.
+				fullEN2 := s.coinbaseSuffix + en2
 				accepted, reason = s.server.OnShareForward(s.workerName, jobID, fullEN2, ntime, nonce, versionBits)
 			}
 			latency := time.Since(shareReceived)
@@ -1072,10 +1093,14 @@ func (s *Session) handleSuggestDifficulty(req *Request) {
 }
 
 func (s *Session) sendNotify(job *Job, cleanJobs bool) {
+	// coinbaseSuffix (non-empty only for a shared sv2proxy upstream channel
+	// with more than one local miner) goes on Coinbase1's tail, not into
+	// extranonce1 — see Session.coinbaseSuffix's doc comment for why.
+	coinbase1 := job.Coinbase1 + s.coinbaseSuffix
 	params := []interface{}{
 		job.ID,
 		job.PrevHash,
-		job.Coinbase1,
+		coinbase1,
 		job.Coinbase2,
 		job.MerkleBranches,
 		job.Version,

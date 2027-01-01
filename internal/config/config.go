@@ -73,6 +73,20 @@ type SV2ProxyConfig struct {
 	PayoutAddress string `json:"payoutAddress"`
 	WorkerName    string `json:"workerName,omitempty"`
 
+	// PrefixBytes is how many bytes of the upstream channel's extranonce2
+	// space sv2proxy.Wire reserves as each local miner's own identity, so
+	// more than one local ASIC can share this one upstream SV2 channel —
+	// see sv2proxy.Wire's own doc comment. Defaults to 1 (multi-miner
+	// sharing stays on) when nil/unset. Some real ASIC firmware hardcodes
+	// an assumption that extranonce1 is exactly 4 bytes (the near-universal
+	// convention) and silently mis-hashes every share when given GoVault's
+	// default 5-byte extranonce1 (4-byte upstream prefix + 1 multiplexing
+	// byte) — found against a real device that mined correctly in solo
+	// mode (clean 4-byte en1) but computed garbage in sv2proxy mode until
+	// this was set to 0. Set explicitly to 0 to drop multi-miner sharing
+	// and give the single local ASIC a clean 4-byte en1 instead.
+	PrefixBytes *int `json:"prefixBytes,omitempty"`
+
 	JD *SV2JDConfig `json:"jd,omitempty"`
 }
 

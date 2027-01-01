@@ -47,7 +47,7 @@ type ShareResult struct {
 type ShareValidator struct {
 	jobManager    *JobManager
 	duplicates    map[string]map[string]bool // jobID -> set of "en2+ntime+nonce"
-	skipDupeCheck bool                        // proxy mode: let upstream pool handle dupes
+	skipDupeCheck bool                       // proxy mode: let upstream pool handle dupes
 	mu            sync.Mutex
 }
 
@@ -262,8 +262,8 @@ func buildFullBlock(job *Job, coinbaseTx []byte, header []byte) (string, error) 
 		block = append(block, 0x00, 0x01) // SegWit marker + flag
 		block = append(block, body...)
 		// Coinbase witness: 1 stack item of 32 zero bytes
-		block = append(block, 0x01)                    // stack count
-		block = append(block, 0x20)                    // 32 bytes
+		block = append(block, 0x01) // stack count
+		block = append(block, 0x20) // 32 bytes
 		block = append(block, make([]byte, 32)...)
 		block = append(block, locktime...)
 	} else {

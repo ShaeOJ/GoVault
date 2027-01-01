@@ -17,6 +17,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math/big"
+	"strconv"
 	"time"
 
 	"govault/internal/stratum"
@@ -56,29 +57,43 @@ const ShareForwardTimeout = 10 * time.Second
 // server.BroadcastUpstreamJob and OnShareForward into that client's own
 // SubmitShare, and compare against this function's body).
 //
-// prefixBytes (0 to use defaultPrefixBytes) is how many bytes of the
+// prefixBytes (negative to use defaultPrefixBytes) is how many bytes of the
 // channel's rollable extranonce2 are reserved as each local miner's
-// identity; the remainder is what's actually offered to local ASICs. Must
-// leave at least 1 byte of local room — returns an error rather than
-// wiring something broken if the channel's extranonce2 allocation is too
-// small for the requested prefixBytes.
+// identity; the remainder is what's actually offered to local ASICs. 0 is a
+// valid, deliberate choice — see config.SV2ProxyConfig.PrefixBytes's doc
+// comment for why a caller might want every local ASIC getting a clean
+// 4-byte extranonce1 over multi-miner sharing. A positive value must still
+// leave at least 1 byte of local room — returns an error rather than wiring
+// something broken if the channel's extranonce2 allocation is too small for
+// the requested prefixBytes.
 func Wire(server *stratum.Server, client *sv2.Client, prefixBytes int) error {
-	if prefixBytes <= 0 {
+	if prefixBytes < 0 {
 		prefixBytes = defaultPrefixBytes
 	}
+	// 0 is a deliberate, valid choice (see appcore's call site and
+	// config.SV2ProxyConfig.PrefixBytes's doc comment — some real ASIC
+	// firmware can't handle a non-4-byte extranonce1) — only a negative
+	// value (the "not specified" case callers that don't expose this as
+	// config should pass) falls back to defaultPrefixBytes.
 	_, extranoncePrefix, extranonceSize := client.ChannelInfo()
 	localEN2Size := int(extranonceSize) - prefixBytes
 	if localEN2Size < 1 {
 		return fmt.Errorf("sv2proxy: channel's extranonce2 size (%d) too small to share across local miners with %d prefix byte(s)", extranonceSize, prefixBytes)
 	}
 
-	// SV2 miners submit their fully-rolled header version directly (no
-	// separate mask/bits negotiation step) — passing an all-ones version
-	// mask here just tells the LOCAL V1 side's own version-rolling
-	// negotiation it may roll any bit freely; the actual value forwarded
-	// upstream is whatever SubmitShareHexSync's versionHex ends up being,
-	// same reasoning bridge.go's SubmitShareHex doc comment gives.
-	server.SetProxyMode(hex.EncodeToString(extranoncePrefix), localEN2Size, prefixBytes, 0xffffffff)
+	// The upstream SV2 leg has no mask concept — a channel just submits the
+	// fully-resolved version directly (see bridge.go's SubmitShareHex doc
+	// comment) — but the LOCAL V1 ASIC still does real BIP320 version-
+	// rolling negotiation, and BIP320 only sanctions bits 13-28
+	// (0x1fffe000) as safe to roll; bits outside that range carry
+	// consensus/soft-fork signaling meaning. An all-ones mask here doesn't
+	// just get echoed back unused — real ASIC version-rolling hardware is
+	// generally built around that standard range, so offering a wider mask
+	// than the spec allows can get a real miner rolling bits its own
+	// silicon doesn't correctly account for, corrupting every resulting
+	// share. Use the standard safe mask, same default handleConfigure
+	// already falls back to outside proxy mode.
+	server.SetProxyMode(hex.EncodeToString(extranoncePrefix), localEN2Size, prefixBytes, 0x1fffe000)
 
 	client.OnJob = func(j *sv2.Job) {
 		bj, err := sv2.JobToBridgeJob(j, true)
@@ -102,7 +117,33 @@ func Wire(server *stratum.Server, client *sv2.Client, prefixBytes int) error {
 	}
 
 	server.OnShareForward = func(workerName, jobID, fullEN2, ntime, nonce, versionBits string) (bool, string) {
-		accepted, reason, err := client.SubmitShareHexSync(jobID, fullEN2, ntime, nonce, versionBits, ShareForwardTimeout)
+		// versionBits here is the LOCAL miner's raw mining.submit version
+		// field — under V1 convention (which this whole session.go code
+		// path is shared with, including real V1-pool proxy mode) that's
+		// only the rolling DELTA, meant to be XORed against the job's own
+		// base version to get the real header version actually hashed
+		// (exactly what stratum.buildBlockHeader does for local validation,
+		// and exactly why a real share's locally-computed difficulty is
+		// correct). SV2 has no such two-part convention — a channel's
+		// submitted version IS the complete, final, already-resolved
+		// version (see asicpool's SubmitSharesExtendedToSubmission doc
+		// comment: masked-replace with an all-ones mask, which only
+		// collapses to "use the submitted value directly" if that value
+		// already IS the whole version). Forwarding the raw delta
+		// unconverted — as the generic V1 path naturally does — hands the
+		// pool a tiny, base-less number instead of a real block version,
+		// corrupting the header and silently zeroing every share's real
+		// difficulty without ever rejecting it outright. Resolve it here,
+		// the one place that's SV2-specific, before it goes on the wire.
+		fullVersionHex := versionBits
+		if versionBits != "" {
+			if raw, err := strconv.ParseUint(versionBits, 16, 32); err == nil {
+				if job := client.CurrentJob(); job != nil {
+					fullVersionHex = fmt.Sprintf("%08x", job.Version^uint32(raw))
+				}
+			}
+		}
+		accepted, reason, err := client.SubmitShareHexSync(jobID, fullEN2, ntime, nonce, fullVersionHex, ShareForwardTimeout)
 		if err != nil {
 			return false, err.Error()
 		}

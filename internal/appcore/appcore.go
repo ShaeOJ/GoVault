@@ -857,7 +857,11 @@ func (a *App) startSV2Proxy() error {
 	a.stratum = srv
 	a.svcMu.Unlock()
 
-	if err := sv2proxy.Wire(srv, client, 1); err != nil {
+	proxyPrefixBytes := -1 // unset -> sv2proxy.Wire's own default (1, multi-miner sharing)
+	if sv2Cfg.PrefixBytes != nil {
+		proxyPrefixBytes = *sv2Cfg.PrefixBytes
+	}
+	if err := sv2proxy.Wire(srv, client, proxyPrefixBytes); err != nil {
 		client.Close()
 		a.svcMu.Lock()
 		a.sv2Client = nil

@@ -43,13 +43,13 @@ type Server struct {
 	log    *logger.Logger
 	config *config.StratumConfig
 
-	currentJobMu sync.RWMutex
+	currentJobMu  sync.RWMutex
 	currentJobVal *Job
 
 	// Proxy mode fields
 	proxyMode        bool
 	upstreamEN1      string
-	proxyPrefixBytes int    // bytes of EN2 used for miner prefix (0-2)
+	proxyPrefixBytes int // bytes of EN2 used for miner prefix (0-2)
 	upstreamDiff     float64
 	upstreamDiffMu   sync.RWMutex
 	proxyVersionMask uint32 // version-rolling mask from upstream (0 = no rolling)
@@ -292,9 +292,10 @@ func (s *Server) acceptLoop() {
 		}
 
 		en1 := s.generateExtranonce1()
+		cbSuffix := s.generateCoinbaseSuffix()
 		sessionID := fmt.Sprintf("s_%08x", s.nextSessionID.Add(1))
 
-		session := newSession(sessionID, conn, s, en1)
+		session := newSession(sessionID, conn, s, en1, cbSuffix)
 		session.remoteIP = remoteIP
 
 		s.sessionMu.Lock()
@@ -358,17 +359,33 @@ func (s *Server) generateExtranonce1() string {
 			// mining.set_extranonce once the miner's dedicated upstream connects.
 			return fmt.Sprintf("%08x", s.nextEN1.Add(1))
 		}
-		if s.proxyPrefixBytes == 0 {
-			// Shared upstream, no prefix — all miners share the upstream EN2 space.
-			return s.upstreamEN1
-		}
-		mask := uint32((1 << (8 * s.proxyPrefixBytes)) - 1)
-		counter := s.nextEN1.Add(1) & mask
-		format := fmt.Sprintf("%%0%dx", s.proxyPrefixBytes*2)
-		return s.upstreamEN1 + fmt.Sprintf(format, counter)
+		// Reported extranonce1 is ALWAYS just the upstream channel's own
+		// prefix here, whether or not multiple local miners are sharing this
+		// channel — see generateCoinbaseSuffix for where per-session
+		// disambiguation actually lives when proxyPrefixBytes > 0, and
+		// SetProxyMode's doc comment for why it isn't folded in here too.
+		return s.upstreamEN1
 	}
 	val := s.nextEN1.Add(1)
 	return fmt.Sprintf("%08x", val)
+}
+
+// generateCoinbaseSuffix returns this session's share of a shared sv2proxy
+// upstream channel's extranonce space, to be appended to job.Coinbase1's
+// tail (see Session.coinbaseSuffix's doc comment) rather than reported as
+// part of extranonce1. Empty outside proxy mode with proxyPrefixBytes > 0 —
+// every other mode either doesn't multiplex a shared upstream channel at
+// all, or (splitMode) already solves this the same way via a different,
+// existing mechanism (proxysplit.Router folding the real pool's EN1 into
+// Coinbase1 itself).
+func (s *Server) generateCoinbaseSuffix() string {
+	if !s.proxyMode || s.OnMinerConnect != nil || s.proxyPrefixBytes <= 0 {
+		return ""
+	}
+	mask := uint32((1 << (8 * s.proxyPrefixBytes)) - 1)
+	counter := s.nextEN1.Add(1) & mask
+	format := fmt.Sprintf("%%0%dx", s.proxyPrefixBytes*2)
+	return fmt.Sprintf(format, counter)
 }
 
 // SetProxyMode configures the server for proxy operation.
@@ -503,18 +520,18 @@ func (s *Server) AvgUpstreamLatencyMs() float64 {
 
 // ProxyDiagnostics holds proxy share pipeline counters.
 type ProxyDiagnostics struct {
-	SharesIn       uint64  `json:"sharesIn"`       // ALL received from miners
-	SharesValid    uint64  `json:"sharesValid"`    // passed validation
-	SharesFwd      uint64  `json:"sharesFwd"`      // forwarded to upstream
-	SharesAccepted uint64  `json:"sharesAccepted"` // accepted by upstream
-	SharesRejected uint64  `json:"sharesRejected"` // rejected by upstream
-	SharesBelow    uint64  `json:"sharesBelow"`    // below upstream diff
-	SharesDupe     uint64  `json:"sharesDupe"`     // duplicate (ASIC re-reads)
-	SharesStale    uint64  `json:"sharesStale"`    // stale job (job not found)
-	UpstreamDiff   float64 `json:"upstreamDiff"`   // current upstream pool diff
-	MinerDiffs     map[string]float64 `json:"minerDiffs"` // worker → session diff
-	MinerDupes     map[string]uint64  `json:"minerDupes"` // worker → duplicate count
-	MinerAccepted  map[string]uint64  `json:"minerAccepted"` // worker → accepted count
+	SharesIn       uint64             `json:"sharesIn"`             // ALL received from miners
+	SharesValid    uint64             `json:"sharesValid"`          // passed validation
+	SharesFwd      uint64             `json:"sharesFwd"`            // forwarded to upstream
+	SharesAccepted uint64             `json:"sharesAccepted"`       // accepted by upstream
+	SharesRejected uint64             `json:"sharesRejected"`       // rejected by upstream
+	SharesBelow    uint64             `json:"sharesBelow"`          // below upstream diff
+	SharesDupe     uint64             `json:"sharesDupe"`           // duplicate (ASIC re-reads)
+	SharesStale    uint64             `json:"sharesStale"`          // stale job (job not found)
+	UpstreamDiff   float64            `json:"upstreamDiff"`         // current upstream pool diff
+	MinerDiffs     map[string]float64 `json:"minerDiffs"`           // worker → session diff
+	MinerDupes     map[string]uint64  `json:"minerDupes"`           // worker → duplicate count
+	MinerAccepted  map[string]uint64  `json:"minerAccepted"`        // worker → accepted count
 	ActivePool     string             `json:"activePool,omitempty"` // split mode only: "A" or "B"
 }
 

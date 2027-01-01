@@ -7,8 +7,8 @@
   import type { ThemeName } from '../lib/stores/theme';
   import { formatNumber, formatDifficulty, formatHashrate } from '../lib/utils/format';
 
-  // Mode: 'solo' or 'proxy'. Proxy is the default for new users.
-  let miningMode: 'solo' | 'proxy' = 'proxy';
+  // Mode: 'solo', 'proxy', or 'sv2proxy'. Proxy is the default for new users.
+  let miningMode: 'solo' | 'proxy' | 'sv2proxy' = 'proxy';
 
   // Shared coin + payout identity (used by both modes; payout address/coinbase
   // tag only matter in solo mode — proxy mode pays out via the pool worker
@@ -76,6 +76,26 @@
   let proxyPassword = 'x';
   let proxyPassThrough = false;
 
+  // sv2proxy mode fields ("Stratum V2 Sovereign") — a local ASIC still
+  // speaks plain V1 to TheVault exactly like ordinary proxy mode, but
+  // TheVault's own upstream connection to the pool speaks Stratum V2
+  // Mining Protocol instead of V1 (non-custodial payout straight to
+  // sv2PayoutAddress, pinned against the pool's published authority key).
+  let sv2Address = '';
+  let sv2AuthorityPubkey = '';
+  let sv2PayoutAddress = '';
+  let sv2WorkerName = '';
+  // sv2SingleMinerCompat (config: sv2Proxy.prefixBytes = 0 when on) trades
+  // away sharing this upstream channel across multiple local ASICs for
+  // compatibility with simpler ASIC firmware that hardcodes a fixed
+  // 4-byte extranonce2 and mis-hashes every share if given anything
+  // smaller — found against a real device (a LuckyMiner BM1366 unit) that
+  // mined correctly in solo mode but computed garbage in SV2 Sovereign
+  // mode until this was set. Off (prefixBytes defaults to 1 server-side)
+  // is the right choice for devices that tolerate a shared 3-byte EN2;
+  // most modern BitAxe-family firmware does.
+  let sv2SingleMinerCompat = false;
+
   // Hashrate-split fields (shared proxy mode only — mutually exclusive with
   // proxyPassThrough). Pool A = the proxyUrl/proxyWorker/proxyPassword fields
   // above; Pool B is separate. splitPercentA is Pool A's share, Pool B gets
@@ -118,6 +138,13 @@
   let proxyTestError = '';
   let proxySaving = false;
   let upstreamStatus: any = null;
+
+  // sv2proxy save state (no connection test yet — the SV2 Noise handshake
+  // isn't exercised by TestUpstreamConnection, which is V1-only; status is
+  // read back from GetUpstreamStatus after Save & Connect instead)
+  let sv2Saving = false;
+  let sv2SaveError = '';
+  let sv2SaveSuccess = false;
 
   // Config file name and path per coin
   const configFiles: Record<string, { file: string; path: string }> = {
@@ -178,11 +205,13 @@
   }
 
   // Plain-language guidance for what username each miner should use, per mode.
-  $: minerUsername = miningMode === 'proxy'
+  $: minerUsername = miningMode === 'proxy' || miningMode === 'sv2proxy'
     ? '<your-pool-address>.<worker>'
     : '<worker-name>';
   $: minerUsernameHint = miningMode === 'proxy'
     ? 'Use the wallet address / username your upstream pool expects, plus a worker label after the dot (e.g. bc1q… .bitaxe1).'
+    : miningMode === 'sv2proxy'
+    ? 'Any label — TheVault authenticates to the pool over SV2 using the payout address/worker set below, independent of what your miner sends.'
     : 'Any label to name the device (e.g. bitaxe1). Blocks pay to the payout address set above.';
 
   async function detectNode() {
@@ -383,7 +412,14 @@
           splitPercentA = cfg.proxy.split.splitPercentA || 80;
         }
       }
-      miningMode = cfg?.miningMode === 'proxy' ? 'proxy' : 'solo';
+      if (cfg?.sv2Proxy) {
+        sv2Address = cfg.sv2Proxy.address || '';
+        sv2AuthorityPubkey = cfg.sv2Proxy.authorityPubkey || '';
+        sv2PayoutAddress = cfg.sv2Proxy.payoutAddress || '';
+        sv2WorkerName = cfg.sv2Proxy.workerName || '';
+        sv2SingleMinerCompat = cfg.sv2Proxy.prefixBytes === 0;
+      }
+      miningMode = cfg?.miningMode === 'proxy' ? 'proxy' : cfg?.miningMode === 'sv2proxy' ? 'sv2proxy' : 'solo';
 
       stratumPort = cfg?.stratum?.port || 10333;
       maxConn = cfg?.stratum?.maxConn || 100;
@@ -590,6 +626,50 @@
     proxySaving = false;
   }
 
+  async function saveSv2Proxy() {
+    sv2Saving = true;
+    sv2SaveError = '';
+    sv2SaveSuccess = false;
+
+    if (!sv2Address.trim() || !sv2AuthorityPubkey.trim() || !sv2PayoutAddress.trim()) {
+      sv2SaveError = 'Pool SV2 address, authority pubkey, and payout address are all required.';
+      sv2Saving = false;
+      return;
+    }
+
+    try {
+      const { GetConfig, UpdateConfig, IsStratumRunning, StopStratum, StartStratum } = await import('../../wailsjs/go/appcore/App');
+      const cfg = await GetConfig();
+      cfg.sv2Proxy = {
+        ...cfg.sv2Proxy, // preserve jd (not edited on this page) rather than dropping it
+        address: sv2Address.trim(),
+        authorityPubkey: sv2AuthorityPubkey.trim(),
+        payoutAddress: sv2PayoutAddress.trim(),
+        workerName: sv2WorkerName.trim(),
+        prefixBytes: sv2SingleMinerCompat ? 0 : undefined,
+      };
+      cfg.mining = { ...cfg.mining, coin: coinId };
+      cfg.miningMode = 'sv2proxy';
+      await UpdateConfig(cfg);
+      miningMode = 'sv2proxy';
+
+      const running = await IsStratumRunning();
+      if (running) {
+        await StopStratum();
+        await StartStratum();
+      } else {
+        await StartStratum();
+      }
+
+      sv2SaveSuccess = true;
+      setTimeout(() => sv2SaveSuccess = false, 3000);
+      refreshUpstreamStatus();
+    } catch (e: any) {
+      sv2SaveError = e?.message || String(e);
+    }
+    sv2Saving = false;
+  }
+
   const poolPresets = [
     { name: 'BTC', label: 'Low Diff', url: 'asicpool.space:4334', coin: 'BTC', logo: 'btc.png', color: '#f7931a' },
     { name: 'BTC', url: 'asicpool.space:4333', coin: 'BTC', logo: 'btc.png', color: '#f7931a' },
@@ -611,13 +691,15 @@
     proxySaveSuccess = false;
   }
 
-  function setMode(mode: 'solo' | 'proxy') {
+  function setMode(mode: 'solo' | 'proxy' | 'sv2proxy') {
     miningMode = mode;
     // Clear results when switching
     testResult = null;
     testError = '';
     proxyTestResult = null;
     proxyTestError = '';
+    sv2SaveError = '';
+    sv2SaveSuccess = false;
   }
 </script>
 
@@ -645,7 +727,7 @@
   <!-- ==================== MODE ==================== -->
   <div>
     <h2 class="text-sm font-medium font-tech uppercase tracking-wider mb-3" style="color: var(--text-primary);">Mining Mode</h2>
-    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+    <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
       <!-- Proxy card (default, shown first) -->
       <button
         class="text-left rounded-xl p-4 transition-all"
@@ -677,6 +759,23 @@
         </div>
         <p class="text-xs" style="color: var(--text-secondary); line-height: 1.5;">
           TheVault builds blocks against your own full node — no pool, no fees, you keep the whole reward. Requires a fully-synced node with RPC enabled.
+        </p>
+      </button>
+
+      <!-- SV2 Sovereign card -->
+      <button
+        class="text-left rounded-xl p-4 transition-all"
+        style="{miningMode === 'sv2proxy'
+          ? 'background: rgba(var(--accent-rgb), 0.12); border: 2px solid var(--accent); box-shadow: 0 0 12px rgba(var(--accent-rgb), 0.2);'
+          : 'background-color: var(--bg-card); border: 2px solid var(--border);'}"
+        on:click={() => setMode('sv2proxy')}
+      >
+        <div class="flex items-center justify-between mb-1.5">
+          <span class="text-sm font-bold font-tech uppercase tracking-wider" style="color: {miningMode === 'sv2proxy' ? 'var(--accent)' : 'var(--text-primary)'};">Stratum V2 Sovereign</span>
+          <span class="text-[10px] font-tech uppercase px-1.5 py-0.5 rounded" style="background: rgba(var(--accent-rgb), 0.15); color: var(--accent);">New</span>
+        </div>
+        <p class="text-xs" style="color: var(--text-secondary); line-height: 1.5;">
+          Proxy to a pool that speaks Stratum V2 (e.g. asicpool's SV2 Sovereign) — encrypted upstream link, pinned pool identity, non-custodial payout straight to your own address.
         </p>
       </button>
     </div>
@@ -723,7 +822,7 @@
       {:else}
         <div class="rounded-lg p-3 flex items-center" style="background-color: var(--bg-secondary); border: 1px solid var(--border);">
           <p class="text-xs" style="color: var(--text-secondary); line-height: 1.5;">
-            In proxy mode, payouts come from the <strong style="color: var(--text-primary);">upstream pool</strong> using the wallet address entered below in Upstream Pool — not this card.
+            In {miningMode === 'sv2proxy' ? 'SV2 Sovereign' : 'proxy'} mode, payouts come from the <strong style="color: var(--text-primary);">upstream pool</strong> using the payout address entered below — not this card.
           </p>
         </div>
       {/if}
@@ -746,7 +845,7 @@
   <!-- ==================== CONNECTION ==================== -->
   <div class="flex items-center gap-2">
     <h2 class="text-sm font-medium font-tech uppercase tracking-wider" style="color: var(--text-primary);">
-      {miningMode === 'proxy' ? 'Connect to your pool' : 'Connect to your node'}
+      {miningMode === 'solo' ? 'Connect to your node' : 'Connect to your pool'}
     </h2>
   </div>
 
@@ -906,6 +1005,12 @@
             </button>
           </div>
 
+          <div class="rounded-lg p-3" style="background-color: var(--bg-secondary); border: 1px solid var(--border);">
+            <p class="text-xs" style="color: var(--text-secondary); line-height: 1.5;">
+              Includes TheVault's standard 1% dev/pool-support fee, split out of any block you find — never from your running balance.
+            </p>
+          </div>
+
           {#if testResult}
             <div class="rounded-lg p-3" style="background: rgba(var(--accent-rgb), 0.05); border: 1px solid rgba(var(--accent-rgb), 0.2);">
               <div class="text-sm font-medium mb-1" style="color: var(--success);">Connection Successful</div>
@@ -1026,7 +1131,7 @@
         </div>
       </div>
     </div>
-  {:else}
+  {:else if miningMode === 'proxy'}
     <!-- ==================== PROXY MODE ==================== -->
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
       <!-- Proxy Settings -->
@@ -1244,6 +1349,12 @@
               <div class="text-xs font-data" style="color: var(--text-secondary);">{proxyTestError}</div>
             </div>
           {/if}
+
+          <div class="rounded-lg p-3" style="background-color: var(--bg-secondary); border: 1px solid var(--border);">
+            <p class="text-xs" style="color: var(--text-secondary); line-height: 1.5;">
+              Includes TheVault's standard 1% dev/pool-support fee, time-sliced into the upstream connection — never taken from your own payout address.
+            </p>
+          </div>
         </div>
       </div>
 
@@ -1384,6 +1495,141 @@
             <p>TheVault connects as a single miner to the upstream pool and relays work to all your local miners.</p>
             <p>Each miner gets its own difficulty via vardiff. Shares that meet the upstream difficulty are forwarded to the pool.</p>
             <p>Hashrate tracking, miner monitoring, and all dashboard stats work the same as solo mode.</p>
+          </div>
+        </div>
+      </div>
+    </div>
+  {:else}
+    <!-- ==================== SV2 SOVEREIGN (sv2proxy) MODE ==================== -->
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+      <!-- SV2 Settings -->
+      <div class="rounded-xl p-6 card-glow" style="background-color: var(--bg-card);">
+        <h3 class="text-sm font-medium font-tech uppercase tracking-wider mb-4" style="color: var(--text-secondary);">Upstream SV2 Pool</h3>
+
+        <div class="space-y-4">
+          <div>
+            <label class="block text-xs mb-1.5 inline-flex items-center gap-1" style="color: var(--text-secondary);" for="sv2-address">
+              Pool SV2 Address <Info tip="host:port of the pool's Stratum V2 Mining Protocol listener (e.g. asicpool's SV2 Sovereign port)" size={12} />
+            </label>
+            <input
+              id="sv2-address"
+              bind:value={sv2Address}
+              class="w-full rounded-lg px-3 py-2 text-sm input-themed"
+              placeholder="pools.example.com:34335"
+            />
+          </div>
+
+          <div>
+            <label class="block text-xs mb-1.5 inline-flex items-center gap-1" style="color: var(--text-secondary);" for="sv2-authkey">
+              Pool Authority Pubkey <Info tip="The pool's published base58check SV2 authority pubkey (from its admin panel / public API). Pinned on every connection — a mismatch is refused, never silently accepted." size={12} />
+            </label>
+            <input
+              id="sv2-authkey"
+              bind:value={sv2AuthorityPubkey}
+              class="w-full rounded-lg px-3 py-2 text-sm input-themed font-mono"
+              placeholder="9bBCRxyHpxtcmTUXYMEgWVWhr76XCgfGfhqWoN11HX7Y3EtuUAa"
+            />
+          </div>
+
+          <div>
+            <label class="block text-xs mb-1.5 inline-flex items-center gap-1" style="color: var(--text-secondary);" for="sv2-payout">
+              {currentCoinSymbol} Payout Address <Info tip="Your own address — SOLO SV2 channels pay it directly, non-custodially, same as solo mode. Must match the coin the pool port above mines." size={12} />
+            </label>
+            <input
+              id="sv2-payout"
+              bind:value={sv2PayoutAddress}
+              class="w-full rounded-lg px-3 py-2 text-sm input-themed"
+              placeholder={addressPlaceholders[coinId] || 'bc1q...'}
+            />
+          </div>
+
+          <div>
+            <label class="block text-xs mb-1.5 inline-flex items-center gap-1" style="color: var(--text-secondary);" for="sv2-worker">
+              Worker Name <Info tip="Optional label appended to the payout address for this channel's user identity (e.g. bitaxe1)." size={12} />
+            </label>
+            <input
+              id="sv2-worker"
+              bind:value={sv2WorkerName}
+              class="w-full rounded-lg px-3 py-2 text-sm input-themed"
+              placeholder="bitaxe1 (optional)"
+            />
+          </div>
+
+          <div class="rounded-lg p-3" style="background-color: var(--bg-secondary); border: 1px solid var(--border);">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-medium inline-flex items-center gap-1" style="color: var(--text-primary);">
+                Single-miner compatibility mode
+                <Info tip="On: this local ASIC gets the full extranonce2 range the upstream channel grants (usually 4 bytes), at the cost of no longer being able to safely share this one SV2 connection with a second simultaneous local miner. Turn this on if a device mines fine in Solo mode but computes nothing but rejected/garbage shares here in SV2 Sovereign mode — some simpler ASIC firmware hardcodes a fixed 4-byte extranonce2 and silently mis-hashes every share when given anything smaller, which is what the default multi-miner-sharing setting (reserving 1 byte to tell miners apart) does. Off is the right default for most modern BitAxe-family firmware, and for any setup running more than one local miner." size={12} />
+              </span>
+              <Toggle bind:checked={sv2SingleMinerCompat} label="" />
+            </div>
+          </div>
+
+          <div class="flex gap-3 pt-2">
+            <button
+              class="flex-1 px-4 py-2 rounded-lg text-sm font-medium font-tech uppercase tracking-wider transition-all glow-border-hover flex items-center justify-center gap-2"
+              style="background: rgba(var(--accent-rgb), 0.1); color: var(--accent); border: 1px solid var(--accent); {sv2Saving ? 'opacity: 0.7;' : ''}"
+              on:click={saveSv2Proxy}
+              disabled={sv2Saving}
+            >
+              {#if sv2Saving}
+                <ThemedSpinner size={16} />
+                Saving...
+              {:else}
+                Save & Connect
+              {/if}
+            </button>
+          </div>
+
+          {#if sv2SaveSuccess}
+            <div class="rounded-lg p-3" style="background: rgba(var(--accent-rgb), 0.05); border: 1px solid rgba(var(--accent-rgb), 0.2);">
+              <div class="text-sm font-medium" style="color: var(--success);">Settings saved. SV2 Sovereign mode active.</div>
+            </div>
+          {/if}
+
+          {#if sv2SaveError}
+            <div class="rounded-lg p-3" style="background: rgba(255,50,50,0.05); border: 1px solid rgba(255,50,50,0.2);">
+              <div class="text-sm font-medium mb-1" style="color: var(--error);">Error</div>
+              <div class="text-xs font-data" style="color: var(--text-secondary);">{sv2SaveError}</div>
+            </div>
+          {/if}
+
+          <div class="rounded-lg p-3" style="background-color: var(--bg-secondary); border: 1px solid var(--border);">
+            <p class="text-xs" style="color: var(--text-secondary); line-height: 1.5;">
+              Includes TheVault's standard 1% dev/pool-support fee, time-sliced into the upstream connection the same way as proxy mode's hashrate splitting — never taken from your own payout address.
+            </p>
+          </div>
+        </div>
+      </div>
+
+      <!-- SV2 Status + Info -->
+      <div class="space-y-4">
+        <div class="rounded-xl p-6 card-glow" style="background-color: var(--bg-card);">
+          <h3 class="text-sm font-medium font-tech uppercase tracking-wider mb-4" style="color: var(--text-secondary);">Upstream Status</h3>
+
+          {#if upstreamStatus?.connected}
+            <div class="flex items-center gap-2">
+              <div
+                class="w-3 h-3 rounded-full status-pulse"
+                style="background-color: var(--success); box-shadow: 0 0 6px var(--success);"
+              ></div>
+              <span class="text-sm font-medium glow-text" style="color: var(--success);">Connected (SV2)</span>
+            </div>
+          {:else}
+            <div class="flex items-center gap-2">
+              <div class="w-3 h-3 rounded-full" style="background-color: var(--text-secondary); opacity: 0.4;"></div>
+              <span class="text-sm" style="color: var(--text-secondary);">Not connected</span>
+            </div>
+          {/if}
+        </div>
+
+        <!-- How it works -->
+        <div class="rounded-xl p-6 card-glow" style="background-color: var(--bg-card);">
+          <h3 class="text-sm font-medium font-tech uppercase tracking-wider mb-3" style="color: var(--text-secondary);">How SV2 Sovereign Mode Works</h3>
+          <div class="text-xs space-y-2" style="color: var(--text-secondary); line-height: 1.6;">
+            <p>TheVault's local-facing side to your miners is unchanged plain Stratum V1 — same as proxy mode. Only TheVault's own upstream link to the pool speaks encrypted Stratum V2.</p>
+            <p>The pool's authority key is pinned on every connect; a mismatch is treated as a possible MITM and refused, never silently accepted.</p>
+            <p>Any block found pays your payout address directly, non-custodially — the pool builds the block but never holds the reward.</p>
           </div>
         </div>
       </div>
