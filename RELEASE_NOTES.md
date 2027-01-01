@@ -1,11 +1,11 @@
 ```
   ┌─────────────────────────────────────────────────────────────┐
-  │  ▄▄ TheVault ▄▄   S T R A T U M   T E R M I N A L   //  v1.2.0 │
+  │  ▄▄ TheVault ▄▄   S T R A T U M   T E R M I N A L   //  v1.5.0 │
   │  ── an ASICpool transmission ── 0% custody · 0% bunker ──     │
   └─────────────────────────────────────────────────────────────┘
 ```
 
-> **INCOMING TRANSMISSION — TheVault v1.2.0**
+> **INCOMING TRANSMISSION — TheVault v1.5.0**
 > The big one: **SV2 Sovereign** — TheVault can now act as a Stratum V2 Job
 > Declaration Client. Your ASIC still speaks plain V1 to TheVault exactly
 > like ordinary proxy mode, but TheVault's own upstream leg to the pool
