@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"govault/internal/coin"
+	"govault/internal/devfee"
 	"govault/internal/node"
 	"sync"
 	"sync/atomic"
@@ -57,6 +58,11 @@ type JobManager struct {
 	coinbaseTag     string
 	extranonce2Size int
 	coinDef         *coin.CoinDef
+
+	// devFeeAddress is GoVault's 1% dev/pool-support fee address for this
+	// coin (see internal/devfee's doc comment) — empty if devfee.Address has
+	// no entry for coinDef.CoinID, in which case no fee output is added.
+	devFeeAddress string
 }
 
 func NewJobManager(payoutAddress, coinbaseTag string, extranonce2Size int, coinDef *coin.CoinDef) *JobManager {
@@ -67,6 +73,7 @@ func NewJobManager(payoutAddress, coinbaseTag string, extranonce2Size int, coinD
 		coinbaseTag:     coinbaseTag,
 		extranonce2Size: extranonce2Size,
 		coinDef:         coinDef,
+		devFeeAddress:   devfee.Address[coinDef.CoinID],
 	}
 }
 
@@ -292,6 +299,11 @@ func (jm *JobManager) buildCoinbase(tmpl *node.BlockTemplate, extranonce1Size in
 		outputCount++ // witness commitment output
 	}
 
+	hasDevFee := jm.devFeeAddress != "" && tmpl.CoinbaseValue > 0
+	if hasDevFee {
+		outputCount++ // dev/pool-support fee output
+	}
+
 	// XEC mandatory outputs
 	hasMinerFund := jm.coinDef.HasMinerFund && tmpl.CoinbaseTxn != nil && tmpl.CoinbaseTxn.MinerFund != nil
 	hasStakingReward := jm.coinDef.HasStakingReward && tmpl.CoinbaseTxn != nil && tmpl.CoinbaseTxn.StakingRewards != nil
@@ -301,8 +313,6 @@ func (jm *JobManager) buildCoinbase(tmpl *node.BlockTemplate, extranonce1Size in
 	if hasStakingReward {
 		outputCount++
 	}
-
-	tx2 = appendCompactSize(tx2, uint64(outputCount))
 
 	// Calculate payout value (subtract mandatory outputs for XEC)
 	payoutValue := tmpl.CoinbaseValue
@@ -317,6 +327,27 @@ func (jm *JobManager) buildCoinbase(tmpl *node.BlockTemplate, extranonce1Size in
 		payoutValue -= stakingRewardValue
 	}
 
+	// Dev/pool-support fee: a flat percentage of the miner's own payout
+	// (not of the full block value, so XEC's mandatory outputs above are
+	// unaffected), carved out before the payout output below. Integer
+	// division floors in the fee's favor by less than 1 satoshi; never
+	// negative since payoutValue is already net of mandatory outputs.
+	// Must finalize outputCount (and hasDevFee) before writing the compact
+	// size below — this is the only output whose inclusion isn't known
+	// until after the value math runs.
+	var devFeeValue int64
+	if hasDevFee {
+		devFeeValue = payoutValue * devfee.PercentWhole / 100
+		if devFeeValue <= 0 {
+			hasDevFee = false
+			outputCount--
+		} else {
+			payoutValue -= devFeeValue
+		}
+	}
+
+	tx2 = appendCompactSize(tx2, uint64(outputCount))
+
 	// Output 0: Payout to configured address
 	valueBytes := make([]byte, 8)
 	binary.LittleEndian.PutUint64(valueBytes, uint64(payoutValue))
@@ -328,6 +359,19 @@ func (jm *JobManager) buildCoinbase(tmpl *node.BlockTemplate, extranonce1Size in
 		return "", "", fmt.Errorf("address to script: %w", err)
 	}
 	tx2 = appendVarBytes(tx2, scriptPubKey)
+
+	// Output: dev/pool-support fee (see internal/devfee)
+	if hasDevFee {
+		feeValueBytes := make([]byte, 8)
+		binary.LittleEndian.PutUint64(feeValueBytes, uint64(devFeeValue))
+		tx2 = append(tx2, feeValueBytes...)
+
+		feeScript, err := coin.AddressToScriptPubKey(jm.coinDef, jm.devFeeAddress)
+		if err != nil {
+			return "", "", fmt.Errorf("devfee address to script: %w", err)
+		}
+		tx2 = appendVarBytes(tx2, feeScript)
+	}
 
 	// Output (SegWit only): Witness commitment
 	if hasWitnessCommitment {
